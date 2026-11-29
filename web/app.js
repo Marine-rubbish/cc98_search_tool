@@ -128,6 +128,11 @@ function drawSummaryResult(prefix, result) {
   if (!result) return;
   if (prefix === 'detailed') panel.open = true;
   $(`${prefix}Coverage`).textContent = summaryCoverage(result);
+  const usageLine = $(`${prefix}Usage`);
+  usageLine.hidden = !result.usage;
+  usageLine.textContent = result.usage
+    ? `输入 token · 缓存命中 ${result.usage.cacheHit} · 未命中 ${result.usage.cacheMiss} · 输出 ${result.usage.output}`
+    : '';
   const { items, sources } = result;
   const byId = new Map(sources.map(source => [source.id, source]));
   for (const item of items) {

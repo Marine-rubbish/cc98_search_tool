@@ -56,13 +56,13 @@ test('摘要回读命中楼层和跨页上下文，合并重复请求并校验�
         await wait(1000, init?.signal ?? undefined);
         throw new Error('模拟上游应先超时');
       }
-      const evidence = JSON.parse(body.messages[1].content).evidence;
+      const evidence = JSON.parse(body.messages[1].content.split('\n\n')[0]).evidence;
       const id = mode === 'bad-reference' ? 999 : evidence.find((source: { floor: number }) => source.floor === 100).id;
-      const detailed = body.messages[0].content.includes('"heading"');
+      const detailed = body.messages[1].content.includes('"heading"');
       const content = JSON.stringify({
         items: [{ ...(detailed && { heading: '岗位信息' }), text: '岗位信息', sourceIds: [id] }], insufficientEvidence: false,
       });
-      return Response.json({ choices: [{
+      return Response.json({ usage: { prompt_cache_hit_tokens: 450, prompt_cache_miss_tokens: 90, completion_tokens: 25 }, choices: [{
         finish_reason: mode === 'truncated' ? 'length' : 'stop',
         message: { content: mode === 'fenced' ? `\`\`\`json\n${content}\n\`\`\`` : content },
       }] });
@@ -103,8 +103,9 @@ test('摘要回读命中楼层和跨页上下文，合并重复请求并校验�
     assert.equal(calls[0]!.body.model, 'deepseek-flash');
     assert.equal(calls[0]!.body.max_tokens, 1024);
     assert.equal(results[0].mode, 'short');
-    const modelInput = calls[0]!.body.messages[1]!.content;
+    const modelInput = calls[0]!.body.messages[1]!.content.split('\n\n')[0]!;
     const { evidence } = JSON.parse(modelInput);
+    assert.deepEqual(results[0].usage, { cacheHit: 450, cacheMiss: 90, output: 25 });
     assert.equal(modelInput.includes('历史命中片段'), false);
     assert.equal(modelInput.includes('https://'), false);
     assert.ok(evidence.some((source: { text: string }) => source.text.includes('更完整的内容')));
@@ -126,6 +127,10 @@ test('摘要回读命中楼层和跨页上下文，合并重复请求并校验�
     assert.equal(detailedResult.mode, 'detailed');
     assert.equal(detailedResult.items[0].heading, '岗位信息');
     assert.equal(calls.at(-1)!.body.max_tokens, 4096);
+    const detailedMessages = calls.at(-1)!.body.messages;
+    assert.deepEqual(detailedMessages[0], calls[0]!.body.messages[0]);
+    assert.equal(detailedMessages[1]!.content.split('\n\n')[0], modelInput);
+    assert.notEqual(detailedMessages[1]!.content, calls[0]!.body.messages[1]!.content);
     mode = 'fenced';
     assert.equal((await summarize()).status, 200);
     mode = 'truncated';
