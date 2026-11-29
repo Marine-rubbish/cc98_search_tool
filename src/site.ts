@@ -65,12 +65,20 @@ export class Site {
     return [...new Map(result.map(board => [board.id, board])).values()];
   }
 
-  /* 读取版面详情，确认 ID、访问权限和主题总数可用于目录分页。 */
-  async board(id: number) {
+  private async boardDetails(id: number) {
     const b = parseBoard(await this.read({ kind: 'board', id }));
     if (b.id !== id || b.topicCount === undefined) throw new ScanError('SCHEMA', '版面信息缺少主题数或 ID 不一致');
-    if (b.canEntry === false) throw new ScanError('FORBIDDEN', `无权访问版面 ${b.name}`);
     return b;
+  }
+
+  /* 未登录时版面详情也可能返回 200 和 canEntry=false，先确认账号再判断权限。 */
+  async board(id: number) {
+    const details = await this.boardDetails(id);
+    if (details.canEntry !== false) return details;
+    integer(object(await this.read({ kind: 'identity' })).id, 1);
+    const confirmed = await this.boardDetails(id);
+    if (confirmed.canEntry === false) throw new ScanError('FORBIDDEN', `当前登录账号无权访问版面 ${confirmed.name}`);
+    return confirmed;
   }
 
   /* 读取主题详情，确认 ID 和实际所属版面，避免跨版置顶扩大搜索范围。 */

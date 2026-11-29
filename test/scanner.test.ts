@@ -45,6 +45,28 @@ test('版面目录展开分类并保留分类名', async () => {
   ]);
 });
 
+test('版面详情拒绝时先核对登录，再区分会话失效与无权访问', async () => {
+  const fixture = new Fixture();
+  const details = { id: 235, name: '求职广场', canEntry: false, topicCount: 26 };
+  const pool = new RequestPool(fixture, 1, 50, new AbortController().signal);
+  const site = new Site(resource => pool.read(resource));
+  fixture.failure = resource => resource.kind === 'board' ? { status: 200, data: details } :
+    resource.kind === 'identity' ? { status: 401 } : undefined;
+  await assert.rejects(site.board(235), { code: 'AUTH', pause: true });
+  assert.deepEqual(fixture.calls.map(resource => resource.kind), ['board', 'identity']);
+
+  fixture.failure = resource => resource.kind === 'board' ? { status: 200, data: details } : undefined;
+  await assert.rejects(site.board(235), { code: 'FORBIDDEN' });
+  assert.deepEqual(fixture.calls.slice(-3).map(resource => resource.kind), ['board', 'identity', 'board']);
+
+  let verified = false;
+  fixture.failure = resource => {
+    if (resource.kind === 'identity') verified = true;
+    if (resource.kind === 'board') return { status: 200, data: { ...details, canEntry: verified } };
+  };
+  assert.equal((await site.board(235)).canEntry, true);
+});
+
 /* 验证并发不改变结果，并覆盖深楼层、标题短路、置顶去重和跨版过滤。 */
 test('串行和并发 20 返回相同主题，包含第 100 楼与范围内置顶', async () => {
   const serial = new Fixture(), parallel = new Fixture();

@@ -45,6 +45,7 @@ export function validApiBase(input, base) {
 export function resourcePath(r) {
   if (!r || typeof r !== 'object') throw new Error('无效读取请求');
   if (r.kind === 'boards') return '/board/all';
+  if (r.kind === 'identity') return '/me';
   if (!Number.isSafeInteger(r.id) || r.id < 1) throw new Error('无效资源 ID');
   if (r.kind === 'board') return `/board/${r.id}`;
   if (r.kind === 'topic') return `/topic/${r.id}`;

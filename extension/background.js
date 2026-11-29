@@ -379,7 +379,13 @@ function openSocket() {
               ws.send(JSON.stringify({ type: 'reply', id: m.id, status: 0, errorCode: 'TAB_SLEEPING' }));
             return;
           }
-          const reply = await readWithRecovery(current, path, m.id);
+          let reply = await readWithRecovery(current, path, m.id);
+          if (m.resource.kind === 'identity' && reply.status === 200) {
+            const accountId = reply.data?.id;
+            if (!Number.isSafeInteger(accountId) || accountId <= 0) reply = { status: 200, data: null };
+            else if (String(accountId) !== current.session.accountId) reply = { status: 0, errorCode: 'SESSION_CHANGED' };
+            else reply = { status: 200, data: { id: accountId } };
+          }
           if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'reply', id: m.id, ...reply }));
         } catch {
           if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'reply', id: m.id, status: 0, errorCode: 'DISCONNECTED' }));

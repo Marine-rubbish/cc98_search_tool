@@ -374,3 +374,22 @@ test('标签页休眠时跳过脚本注入，唤醒后自动连接', async () =>
   assert.equal(worker.scripts.length, priorScripts);
   socket.close();
 });
+
+test('运行中的登录核验只传递账号 ID，账号不一致时拒绝会话', async () => {
+  const tabs = [{ id: 2, url: 'https://www.cc98.org/' }];
+  let accountId = 42;
+  const worker = await background(tabs, { localServer: { port: 9876, token: key } }, undefined, {
+    read: async request => request.path === '/me'
+      ? { status: 200, data: { id: accountId, privateField: 'fixture' } }
+      : { status: 200, data: [{ id: 235, name: '求职广场' }] },
+  });
+  await worker.settle();
+  const socket = worker.sockets[0]!;
+  const request = { data: JSON.stringify({ type: 'read', id: 'check-account', resource: { kind: 'identity' } }) };
+  await socket.onmessage?.(request);
+  assert.deepEqual(worker.sent.at(-1), { type: 'reply', id: 'check-account', status: 200, data: { id: 42 } });
+  accountId = 43;
+  await socket.onmessage?.(request);
+  assert.deepEqual(worker.sent.at(-1), { type: 'reply', id: 'check-account', status: 0, errorCode: 'SESSION_CHANGED' });
+  socket.close();
+});

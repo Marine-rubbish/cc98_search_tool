@@ -2,7 +2,7 @@ import { formatQuery, parseQuery } from './query.js';
 
 /* 本地服务与扩展之间只传递这些论坛资源描述，由扩展转换为固定的只读路径。 */
 export type Resource =
-  | { kind: 'boards' }
+  | { kind: 'boards' | 'identity' }
   | { kind: 'board' | 'pinned' | 'topic'; id: number }
   | { kind: 'topics' | 'posts'; id: number; from: number; size: number };
 

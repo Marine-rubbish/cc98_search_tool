@@ -57,6 +57,7 @@ export class Fixture implements Transport {
       /* 各资源使用同一份主题和正文数据，保证目录、详情与楼层相互一致。 */
       switch (r.kind) {
         case 'boards': data = this.boardList; break;
+        case 'identity': data = { id: Number(this.identity?.accountId) }; break;
         case 'board': data = { ...this.boardList.find(b => b.id === r.id), canEntry: true, topicCount: r.id === 235 ? 26 : 0 }; break;
         case 'topics': data = r.id === 235 ? [...this.topics.values()].slice(0, 26).slice(r.from, r.from + r.size) : []; break;
         case 'pinned': data = this.pinned.map(id => this.topics.get(id)); break;
