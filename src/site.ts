@@ -1,6 +1,11 @@
 import type { Board, Post, Topic, Resource } from './types.js';
 import { ScanError } from './types.js';
 
+export function topicUrl(forumBase: string, topicId: number, floor?: number) {
+  const page = floor === undefined ? '1' : `${Math.ceil(floor / 10)}#${floor % 10}`;
+  return new URL(`topic/${topicId}/${page}`, forumBase).href;
+}
+
 /* 校验接口值为非空、非数组的对象，避免将登录页或异常响应当成论坛数据。 */
 function object(v: unknown): Record<string, unknown> {
   if (!v || typeof v !== 'object' || Array.isArray(v)) throw new ScanError('SCHEMA', '接口未返回预期对象');

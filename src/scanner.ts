@@ -1,5 +1,5 @@
 import { Store } from './store.js';
-import { Site } from './site.js';
+import { Site, topicUrl } from './site.js';
 import { RequestPool, wait } from './pool.js';
 import { compileQuery, type CompiledQuery } from './matcher.js';
 import { sameTopic, TopicVerifier } from './topic-verifier.js';
@@ -390,7 +390,7 @@ export class Scanner {
     const makeMatch = (snippet: string, floor?: number, postId?: number): Match => ({
       topicId: topic.id, boardId: board.id, boardName: board.name, title: topic.title,
       kind: floor === undefined ? 'title' : 'post', floor, postId, snippet,
-      url: new URL(`topic/${topic.id}/${floor ? Math.ceil(floor / 10) : 1}${floor ? `#${floor % 10}` : ''}`, job.session.forumBase).href,
+      url: topicUrl(job.session.forumBase, topic.id, floor),
     });
 
     const state = query.createState(), evidence: MatchEvidence[] = [];

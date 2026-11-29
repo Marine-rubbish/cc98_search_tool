@@ -20,6 +20,7 @@ const observed = new Map();
 const observedAuthorization = new Map();
 const authorizationWaiters = new Map();
 const activeReads = new Map();
+const sleepingTabMessage = 'CC98 标签页正在休眠，请切到论坛标签页唤醒后再试';
 
 /* 兼容旧版已保存的连接，所有事件都在存储恢复后执行。 */
 const restored = chrome.storage.local.get(['connection', 'pendingConnection', 'localServer', 'autoConnect']).then(data => {
@@ -178,6 +179,7 @@ function recoverUnauthorized(current) {
  */
 async function connect(settings, attempt) {
   const tab = await chrome.tabs.get(settings.tabId);
+  if (tab.frozen || tab.discarded) throw new Error(sleepingTabMessage);
   const base = forumBase(tab.url);
   const authorization = await getAuthorization(tab.id);
   const inspected = await execute(tab.id, inspectPage, [base, authorization]);
@@ -371,6 +373,12 @@ function openSocket() {
           /* 每次读取前确认标签页仍属于原论坛，并使用最新捕获的认证头。 */
           const tab = await chrome.tabs.get(current.tabId);
           if (forumBase(tab.url) !== current.session.forumBase) throw new Error('标签页已改变');
+          if (tab.frozen || tab.discarded) {
+            credentialFailureState = sleepingTabMessage;
+            if (ws.readyState === WebSocket.OPEN)
+              ws.send(JSON.stringify({ type: 'reply', id: m.id, status: 0, errorCode: 'TAB_SLEEPING' }));
+            return;
+          }
           const reply = await readWithRecovery(current, path, m.id);
           if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'reply', id: m.id, ...reply }));
         } catch {
@@ -470,7 +478,7 @@ chrome.tabs.onRemoved.addListener(tabId => {
 
 /* 搜索页、论坛登录或刷新完成后立即重试，无需先打开扩展弹窗。 */
 chrome.tabs.onUpdated.addListener(async (_tabId, change, tab) => {
-  if (change.status !== 'complete') return;
+  if (change.status !== 'complete' && change.frozen !== false) return;
   if (!localPagePort(tab.url)) { try { forumBase(tab.url); } catch { return; } }
   await ensureConnected();
 });

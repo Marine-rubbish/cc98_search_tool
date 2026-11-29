@@ -13,4 +13,20 @@ textarea:focus{outline:2px solid #6d9f7c;outline-offset:2px}
 #queryPreview{display:block;white-space:pre-wrap;overflow-wrap:anywhere;border-left:3px solid #8ba887;background:#edf3e8;padding:10px;font-size:12px;line-height:1.8}
 .query-warning{font-size:12px;color:#8e5137;line-height:1.6}.evidence{border-left:2px solid #dce6d6;padding:4px 12px;margin-top:12px}
 .evidence a{font-size:12px;color:#467452}#jobQuery{overflow-wrap:anywhere}.results-heading select{min-width:0}
+.summary-panel {
+  margin-top: 16px;
+  padding: 14px 16px;
+  border: 1px solid #dce6d6;
+  border-radius: 8px;
+  background: #f4f7ef;
+}
+.summary-panel p { margin: 7px 0 0; }
+.summary-panel .summary-error { color: #8e5137; }
+.summary-panel ul { margin: 8px 0 0; padding-left: 20px; font-size: 13px; line-height: 1.7; }
+.summary-panel li + li { margin-top: 6px; }
+.summary-panel a { display: inline-block; margin-left: 8px; color: #467452; font-size: 12px; overflow-wrap: anywhere; }
+#summarizeDetailed, #detailedResult, #exportDetailed { margin-top: 12px; }
+#detailedResult > summary { cursor: pointer; font-size: 14px; font-weight: 600; }
+#detailedItems section { margin-top: 12px; border-top: 1px solid #dce6d6; padding-top: 10px; font-size: 13px; line-height: 1.7; overflow-wrap: anywhere; }
+#detailedItems h4 { margin: 0; }
 @media(max-width:850px){header{height:68px;padding:0 20px}main{padding:28px 18px}.workspace{grid-template-columns:1fr}.panel{padding:20px}.results-panel{padding:22px 18px;min-height:420px}.boards{max-height:190px}.intro h1{letter-spacing:0}.results-heading{align-items:flex-start}.empty{padding:65px 5px}.metrics strong{font-size:23px}.metrics span{font-size:10px}.setup{padding:15px}.connection{font-size:11px}}

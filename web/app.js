@@ -4,6 +4,10 @@ import { QueryEditor } from './query-editor.js';
 const $ = id => document.getElementById(id);
 let token, boards = [], selected = new Set([235, 459]), jobId = '', shown = 100, previousConnected = false, pollingError;
 const activeStatuses = new Set(['running', 'waiting_connection', 'waiting_login']);
+const summaryStatuses = new Set(['finished_unverified', 'partial', 'paused', 'cancelled']);
+const summaries = new Map();
+let summaryEnabled = false, summaryConnected = false, summaryJob, drawSequence = 0;
+const drawnSummaries = new Map();
 const labels = {
   running: '扫描中',
   waiting_connection: '等待扩展',
@@ -64,12 +68,105 @@ async function loadBoards() {
   drawBoards();
 }
 
+function summaryState(job, mode) {
+  if (!job) return;
+  const state = summaries.get(`${job.id}:${mode}`);
+  return state?.run === job.run ? state : undefined;
+}
+
+function drawSummary() {
+  const job = summaryJob?.id === jobId ? summaryJob : undefined;
+  $('summaryPanel').hidden = !job;
+  const eligible = job && job.total > 0 && summaryStatuses.has(job.status);
+  const current = eligible ? summaryState(job, 'short') : undefined;
+  const detailed = eligible ? summaryState(job, 'detailed') : undefined;
+  const canGenerate = eligible && summaryEnabled && summaryConnected && !current?.pending && !detailed?.pending;
+  $('summarize').disabled = !canGenerate;
+  $('summarize').textContent = current?.pending ? '正在生成…' : current?.result ? '重新生成短摘要' : 'AI 总结';
+  $('summarizeDetailed').hidden = !current?.result;
+  $('summarizeDetailed').disabled = !canGenerate;
+  $('summarizeDetailed').textContent = detailed?.pending ? '正在生成详细总结…' :
+    detailed?.result ? '重新生成详细总结' : '生成详细总结';
+  $('summaryHint').hidden = !eligible;
+  const message = !job ? '' :
+    !summaryStatuses.has(job.status) ? '扫描结束或停止后，可以总结已有命中。' :
+    !job.total ? '这个任务还没有可总结的命中。' :
+    current?.pending ? '正在回读楼层并生成摘要…' : current?.error ||
+      (!summaryEnabled ? '请在数据目录（默认 .cc98）的 deepseek-key 文件中填入 DeepSeek API Key，然后重启本地服务。' :
+        !summaryConnected ? '请先连接已登录 CC98 的浏览器扩展。' : '');
+  $('summaryStatus').hidden = !message;
+  if ($('summaryStatus').textContent !== message) $('summaryStatus').textContent = message;
+  $('summaryStatus').classList.toggle('summary-error', !!current?.error);
+  $('detailedStatus').hidden = !detailed?.error;
+  if ($('detailedStatus').textContent !== (detailed?.error ?? '')) $('detailedStatus').textContent = detailed?.error ?? '';
+  drawSummaryResult('summary', current?.result);
+  drawSummaryResult('detailed', detailed?.result);
+}
+
+function summaryCoverage({ coverage, insufficientEvidence }) {
+  const scanNote = {
+    partial: '本轮扫描有读取问题',
+    paused: '扫描已暂停，仅基于暂停前的命中',
+    cancelled: '扫描已取消，仅基于取消前的命中',
+  }[coverage.scanStatus];
+  const notes = [
+    `基于 ${coverage.usedTopics} / ${coverage.totalMatchedTopics} 个命中主题的 ${coverage.usedFloors} 个已读取楼层`,
+    scanNote || (coverage.partial && '本轮扫描有遗漏'),
+    coverage.readFailures > 0 && `${coverage.readFailures} 页楼层回读失败`,
+    insufficientEvidence && '现有证据不足以完整回答查询',
+  ];
+  return notes.filter(Boolean).join(' · ');
+}
+
+function drawSummaryResult(prefix, result) {
+  const panel = $(`${prefix}Result`);
+  panel.hidden = !result;
+  if (drawnSummaries.get(prefix) === result) return;
+  drawnSummaries.set(prefix, result);
+  const list = $(`${prefix}Items`);
+  list.replaceChildren();
+  if (!result) return;
+  if (prefix === 'detailed') panel.open = true;
+  $(`${prefix}Coverage`).textContent = summaryCoverage(result);
+  const { items, sources } = result;
+  const byId = new Map(sources.map(source => [source.id, source]));
+  for (const item of items) {
+    const row = document.createElement(item.heading ? 'section' : 'li');
+    if (item.heading) {
+      const heading = document.createElement('h4');
+      heading.textContent = item.heading;
+      const text = document.createElement('p');
+      text.textContent = item.text;
+      row.append(heading, text);
+    } else row.textContent = item.text;
+    for (const id of item.sourceIds) {
+      const source = byId.get(id);
+      if (!source) continue;
+      const url = new URL(source.url);
+      if (url.protocol !== 'https:') continue;
+      const link = document.createElement('a');
+      link.href = url.href; link.target = '_blank'; link.rel = 'noopener noreferrer';
+      link.textContent = `[${id}] ${source.title} · ${source.floor} 楼`;
+      row.append(link);
+    }
+    list.append(row);
+  }
+}
+
 /* 读取当前任务及一页结果，刷新状态、计数、问题项和命中列表。 */
 async function drawJob() {
+  const id = jobId, sequence = ++drawSequence;
   $('empty').hidden = !!jobId; $('jobPanel').hidden = !jobId;
-  if (!jobId) return;
-  const result = await api(`jobs/${jobId}/results?limit=${shown}`);
+  if (summaryJob?.id !== id) {
+    summaryJob = undefined;
+    drawSummary();
+  }
+  if (!id) return;
+  const result = await api(`jobs/${id}/results?limit=${shown}`);
+  if (jobId !== id || sequence !== drawSequence) return;
   const job = result.job, counts = job.counts;
+  summaryJob = { id, run: job.run, status: job.status, total: result.total, query: job.options.keyword };
+  drawSummary();
   $('jobState').textContent = labels[job.status] || job.status;
   $('jobState').classList.toggle('waiting', job.status === 'waiting_connection' || job.status === 'waiting_login');
   $('jobQuery').textContent = `「${job.options.keyword}」`;
@@ -129,6 +226,8 @@ async function drawJob() {
 /* 刷新连接状态和任务列表，并在首次连上 Chrome 时自动加载版面。 */
 async function refresh() {
   const doctor = await api('doctor');
+  summaryEnabled = doctor.summaryEnabled;
+  summaryConnected = doctor.connected;
   $('connection').textContent = doctor.connected ? 'Chrome 已连接' : '等待扩展自动连接';
   $('connection').classList.toggle('connected', doctor.connected);
   $('setupHint').textContent = doctor.connected ? '已连接，可直接搜索' : '打开已登录的 CC98 即可自动连接';
@@ -181,12 +280,56 @@ for (const action of ['pause', 'cancel', 'resume']) $(action).addEventListener('
 /* 每次多显示 100 条，页面最多渲染 1000 条，更多结果通过导出获取。 */
 $('more').addEventListener('click', guarded(async () => { shown = Math.min(1000, shown + 100); await drawJob(); }));
 
+async function startSummary(mode, button) {
+  const job = summaryJob;
+  if (!job || job.id !== jobId || button.disabled) return;
+  const state = { run: job.run, pending: true, result: summaryState(job, mode)?.result };
+  summaries.set(`${job.id}:${mode}`, state);
+  drawSummary();
+  try {
+    state.result = await api(`jobs/${job.id}/summarize`, { run: job.run, mode });
+  } catch (error) {
+    state.error = error.message;
+  } finally {
+    state.pending = false;
+    drawSummary();
+  }
+}
+
+$('summarize').addEventListener('click', event => startSummary('short', event.currentTarget));
+$('summarizeDetailed').addEventListener('click', event => startSummary('detailed', event.currentTarget));
+
+function downloadFile(filename, text, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const link = document.createElement('a');
+  link.href = url; link.download = filename; link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+$('exportDetailed').addEventListener('click', () => {
+  const job = summaryJob;
+  if (!job || job.id !== jobId) return;
+  const result = summaryState(job, 'detailed')?.result;
+  if (!result) return;
+  const markdownText = text => text.replace(/\s+/g, ' ').replace(/[\\`*_\[\]<>#!|~]/g, '\\$&');
+  const byId = new Map(result.sources.map(source => [source.id, source]));
+  const out = ['# CC98 详细总结', markdownText(job.query), summaryCoverage(result)];
+  for (const item of result.items) {
+    const links = item.sourceIds.flatMap(id => {
+      const source = byId.get(id);
+      if (!source) return [];
+      const url = new URL(source.url);
+      return url.protocol === 'https:' ? [`[${id} · ${markdownText(source.title)} · ${source.floor} 楼](<${url.href}>)`] : [];
+    });
+    out.push(`## ${markdownText(item.heading)}`, markdownText(item.text), links.join(' · '));
+  }
+  downloadFile(`cc98-summary-${job.id}.md`, out.join('\n\n') + '\n', 'text/markdown;charset=utf-8');
+});
+
 /* 获取完整结果并生成临时 Blob 下载，不在服务端额外写导出文件。 */
 $('export').addEventListener('click', guarded(async () => {
   const data = await api(`jobs/${jobId}/export`);
-  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
-  const link = document.createElement('a'); link.href = url; link.download = `cc98-${jobId}.json`; link.click();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  downloadFile(`cc98-${data.job.id}.json`, JSON.stringify(data, null, 2), 'application/json');
 }));
 
 /* 每两秒轮询连接和任务进度；单次失败只提示，不终止后续轮询。 */

@@ -66,7 +66,7 @@ test('bootstrap 来源限制仍生效，凭据不出现在页面源码中', asyn
   } finally { await app.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
-type Tab = { id: number; url: string; active?: boolean };
+type Tab = { id: number; url: string; active?: boolean; frozen?: boolean; discarded?: boolean };
 type Saved = Record<string, any>;
 type BackgroundBehavior = {
   identify?: (authorization: string | null) => Promise<any>;
@@ -353,4 +353,24 @@ test('等待登录时保留操作入口；缺少服务或论坛时不自动新�
   assert.equal(missing.created.length, 0);
   await missing.message('open-search');
   assert.deepEqual(missing.created, ['http://127.0.0.1:9876/']);
+});
+
+test('标签页休眠时跳过脚本注入，唤醒后自动连接', async () => {
+  const tab = { id: 2, url: 'https://www.cc98.org/', frozen: true };
+  const worker = await background([tab], { localServer: { port: 9876, token: key } });
+  await worker.settle();
+  assert.equal(worker.scripts.length, 0);
+  assert.match((await worker.message('status')).state, /休眠/);
+
+  tab.frozen = false;
+  await worker.listeners.updated!(tab.id, { frozen: false }, tab);
+  assert.equal((await worker.message('status')).connected, true);
+
+  const socket = worker.sockets[0]!;
+  const priorScripts = worker.scripts.length;
+  tab.frozen = true;
+  await socket.onmessage?.({ data: JSON.stringify({ type: 'read', id: 'sleeping', resource: { kind: 'boards' } }) });
+  assert.deepEqual(worker.sent.at(-1), { type: 'reply', id: 'sleeping', status: 0, errorCode: 'TAB_SLEEPING' });
+  assert.equal(worker.scripts.length, priorScripts);
+  socket.close();
 });

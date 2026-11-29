@@ -94,6 +94,18 @@ Windows 可以双击 **`stop-cc98-search.cmd`**，也可以运行：
 
 任务开始后条件固定，修改条件需新建任务。满足当前条件后就会停止读取该帖，因此 OR 结果不保证列出全帖所有命中词，也不能直接把旧结果改成新的交集筛选。
 
+### AI 总结
+
+在项目数据目录中创建纯文本文件 `deepseek-key`。默认路径是 `.cc98/deepseek-key`，使用 `--data-dir` 时放在指定目录。文件名没有 `.txt` 后缀，内容只填一行 DeepSeek API Key。默认的 `.cc98/` 已被 Git 忽略。 [创建 DeepSeek API Key](https://platform.deepseek.com/api_keys)
+
+保存后，若后台服务已运行，先双击 `stop-cc98-search.cmd` 停止，再双击 `start-cc98-search.cmd` 启动。以后双击启动即可复用这份配置。服务每次启动时读取 Key。如果启动环境同时设置了非空的 `DEEPSEEK_API_KEY`，环境变量优先。
+
+有命中的任务在扫描结束、暂停或取消后，都可以在结果区点击「AI 总结」。暂停或取消的摘要会注明扫描状态，并基于停止前的命中。浏览器需要用执行原搜索的同一 CC98 账号和站点登录。服务按结果顺序最多取 10 个命中主题，回读主楼、已知命中楼层所在页和必要的相邻页。优先选命中楼层和相关上下文，模型输入材料上限为 8,000 字符。摘要会显示实际使用的主题数、楼层数和可点击的来源。
+
+点击按钮会把原查询、帖子标题、版面名和选中的楼层文字发送给 DeepSeek Flash（`deepseek-flash`）。两种摘要均显式关闭思考与工具调用，包括联网搜索和链接阅读。短摘要最多生成 1,024 个输出 token，详细总结最多生成 4,096 个输出 token，输入与输出按 DeepSeek 的模型价格计费。论坛访问令牌留在浏览器，API Key 留在服务端。 [DeepSeek API 参数](https://api-docs.deepseek.com/zh-cn/api/create-chat-completion/) · [模型与价格](https://api-docs.deepseek.com/zh-cn/quick_start/pricing)
+
+默认生成最多 3 条带引用的短摘要。需要细节时，点击「生成详细总结」，服务会再次回读并调用模型，按讨论主题展示总结和楼层引用。「下载 Markdown」可保存已生成的详细总结及来源链接。
+
 ## 搜索结果如何产生
 
 - 扫描所选版面的历史主题，不依赖 CC98 站内关键词搜索。

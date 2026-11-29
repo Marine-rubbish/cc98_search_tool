@@ -8,6 +8,7 @@ import { Store } from './store.js';
 import { Scanner } from './scanner.js';
 import { parseOptions, errorInfo, ScanError } from './types.js';
 import { suggestQuery } from './dictionary.js';
+import { createSummarizer, summaryStatuses, summaryTopicLimit, type SummaryMode, type SummaryOptions } from './summarizer.js';
 import type { Transport } from './types.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -41,11 +42,23 @@ function resumeTopicIds(input: unknown): number[] | undefined {
   return [...new Set(value as number[])];
 }
 
+async function readDeepSeekKey(dataDir: string): Promise<string | undefined> {
+  try {
+    return (await readFile(resolve(dataDir, 'deepseek-key'), 'utf8')).trim();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+      console.warn('无法读取数据目录中的 deepseek-key，AI 总结未启用');
+    return undefined;
+  }
+}
+
 /*
  * 启动仅监听 127.0.0.1 的本地服务，组合 HTTP API、静态页面、扫描器和扩展桥。
  * 测试可注入 Transport 和配对码；实际运行使用 Bridge 与持久化数据目录。
  */
-export async function startServer(options: { port?: number; dataDir?: string; transport?: Transport; token?: string } = {}) {
+export async function startServer(options: {
+  port?: number; dataDir?: string; transport?: Transport; token?: string; summary?: SummaryOptions;
+} = {}) {
   const dataDir = resolve(options.dataDir ?? resolve(root, '.cc98'));
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
   await chmod(dataDir, 0o700);
@@ -66,6 +79,10 @@ export async function startServer(options: { port?: number; dataDir?: string; tr
   const server = createServer((req, res) => { void handle(req, res); });
   const bridge = new Bridge(server, secret);
   const transport = options.transport ?? bridge;
+  const apiKey = options.summary?.apiKey ?? (process.env.DEEPSEEK_API_KEY?.trim() || await readDeepSeekKey(dataDir));
+  const summarizer = createSummarizer(transport, { ...options.summary, apiKey });
+  const summaryShutdown = new AbortController();
+  let pendingSummary: { jobId: string; run: number; mode: SummaryMode; result: ReturnType<typeof summarizer.generate> } | undefined;
 
   /* 为任务详情补充当前轮次计数和主题级失败项。 */
   const summary = (id: string) => {
@@ -108,6 +125,7 @@ export async function startServer(options: { port?: number; dataDir?: string; tr
             connection: transport === bridge ? bridge.diagnostics() : { connected },
             busy: scanner.busy(),
             defaultConcurrency: 20,
+            summaryEnabled: summarizer.enabled,
           });
         }
         if (req.method === 'GET' && path === '/api/boards') return json(res, await scanner.boards());
@@ -117,12 +135,40 @@ export async function startServer(options: { port?: number; dataDir?: string; tr
         if (req.method === 'POST' && path === '/api/jobs') return json(res, await scanner.start(parseOptions(await body(req))), 201);
 
         /* 单个任务的详情、结果、导出、控制和历史共用一条受限路由。 */
-        const match = path.match(/^\/api\/jobs\/([a-zA-Z0-9-]+)(?:\/(results|export|cancel|resume|history|pause))?$/);
+        const match = path.match(/^\/api\/jobs\/([a-zA-Z0-9-]+)(?:\/(results|export|cancel|resume|history|pause|summarize))?$/);
         if (match) {
           const id = match[1]!, action = match[2];
           const job = store.get(id);
           if (req.method === 'GET' && !action) return json(res, summary(id));
           if (req.method === 'GET' && action === 'history') return json(res, store.history(job));
+          if (req.method === 'POST' && action === 'summarize') {
+            const input = await body(req) as { run?: unknown; mode?: unknown } | null;
+            const run = input?.run;
+            const mode = input?.mode === undefined ? 'short' : input.mode;
+            if (typeof run !== 'number' || !Number.isSafeInteger(run) || run < 1)
+              throw new ScanError('INPUT', '请提供要总结的任务轮次');
+            if (mode !== 'short' && mode !== 'detailed')
+              throw new ScanError('INPUT', '无效的摘要模式');
+            const ensureCurrent = () => {
+              const current = store.get(id);
+              if (current.run !== run || !summaryStatuses.has(current.status))
+                throw new ScanError('BUSY', '任务轮次已更新或仍在扫描，请刷新结果后再生成摘要');
+              return current;
+            };
+            const current = ensureCurrent();
+            if (pendingSummary) {
+              if (pendingSummary.jobId !== id || pendingSummary.run !== run || pendingSummary.mode !== mode)
+                throw new ScanError('BUSY', '有摘要正在生成，请稍后重试');
+              return json(res, await pendingSummary.result);
+            }
+            const total = store.counts(current).matched;
+            if (!total) throw new ScanError('SUMMARY_NO_EVIDENCE', '当前轮次没有命中主题');
+            const matches = store.results(current, 0, summaryTopicLimit);
+            const result = summarizer.generate(current, matches, total, ensureCurrent, summaryShutdown.signal, mode);
+            pendingSummary = { jobId: id, run, mode, result };
+            try { return json(res, await result); }
+            finally { pendingSummary = undefined; }
+          }
           if (req.method === 'GET' && (action === 'results' || action === 'export')) {
             const from = numberParam(url.searchParams.get('from'), 0, Number.MAX_SAFE_INTEGER);
             /* SQLite 的 LIMIT -1 表示不限制条数，用于完整导出当前轮次。 */
@@ -151,7 +197,10 @@ export async function startServer(options: { port?: number; dataDir?: string; tr
     } catch (error) {
       const info = errorInfo(error);
       /* 可预期的输入、资源和忙碌错误映射到明确状态，其余错误返回服务不可用。 */
-      json(res, { error: info.message, code: info.code }, info.code === 'NOT_FOUND' ? 404 : info.code === 'INPUT' ? 400 : info.code === 'BUSY' ? 409 : 503);
+      const status = { NOT_FOUND: 404, INPUT: 400, BUSY: 409, SUMMARY_SESSION: 409, SUMMARY_NO_EVIDENCE: 422,
+        SUMMARY_RATE_LIMIT: 429, SUMMARY_BALANCE: 402, SUMMARY_TIMEOUT: 504, SUMMARY_READ_TIMEOUT: 504,
+        SUMMARY_OUTPUT: 502, SUMMARY_UPSTREAM: 502 };
+      json(res, { error: info.message, code: info.code }, status[info.code as keyof typeof status] ?? 503);
     }
   }
 
@@ -177,6 +226,7 @@ export async function startServer(options: { port?: number; dataDir?: string; tr
     origin, token: secret, store, scanner, bridge,
     /* 按扫描器、桥、HTTP、数据库的顺序释放资源，活动任务会先落盘为暂停。 */
     async close() {
+      summaryShutdown.abort(new ScanError('SUMMARY_DISABLED', '本地服务正在关闭'));
       await scanner.shutdown();
       await bridge.close();
       await new Promise<void>((done, reject) => { server.close(error => error ? reject(error) : done()); server.closeIdleConnections(); });

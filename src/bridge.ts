@@ -100,14 +100,16 @@ export class Bridge implements Transport {
         if (!p) return;
         p.clean();
         /* 会话与认证错误会使整条连接失效，所有并发请求统一进入恢复等待。 */
-        if (['SESSION_CHANGED', 'DISCONNECTED', 'AUTH_REQUIRED'].includes(m.errorCode) || m.status === 401) {
+        if (['SESSION_CHANGED', 'DISCONNECTED', 'AUTH_REQUIRED', 'TAB_SLEEPING'].includes(m.errorCode) || m.status === 401) {
           const code = m.status === 401 ? 'AUTH_REQUIRED' : m.errorCode;
           const message = code === 'AUTH_REQUIRED'
             ? 'CC98 登录需要恢复'
             : code === 'SESSION_CHANGED'
               ? 'Chrome 标签页、账号或站点已改变'
-              : 'Chrome 扩展连接已断开';
-          const failure = new ScanError(code, message, true);
+              : code === 'TAB_SLEEPING'
+                ? 'CC98 标签页正在休眠，请切到论坛标签页唤醒后再试'
+                : 'Chrome 扩展连接已断开';
+          const failure = new ScanError(code === 'TAB_SLEEPING' ? 'DISCONNECTED' : code, message, true);
           p.reject(failure);
           this.disconnect(failure, code.toLowerCase());
         } else if (!Number.isInteger(m.status) || m.status < 0 || m.status > 599) {
