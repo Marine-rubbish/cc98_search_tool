@@ -64,11 +64,24 @@ export interface SearchQuery {
   groups: { facet: 'company' | 'location' | 'skill' | 'other'; operator: 'and' | 'or'; terms: QueryTerm[] }[];
 }
 /* 并发数限制同时占用的请求槽位；query 存条件快照，keyword 保留为任务的可读说明。 */
-export interface SearchOptions { keyword: string; query?: SearchQuery; boardIds: number[]; concurrency: number; requestsPerSecond: number; caseSensitive: boolean }
+export interface CommunityAlias {
+  company: string;
+  alias: string;
+  boardId?: number;
+  source: string;
+  url?: string;
+}
+export interface SearchOptions {
+  keyword: string; query?: SearchQuery; boardIds: number[]; concurrency: number; requestsPerSecond: number; caseSensitive: boolean;
+  includeCommunityAliases?: true;
+  communityAliases?: CommunityAlias[];
+}
 /* 逻辑词首次命中的证据；索引指向任务中保存的组和词，避免同名条件混淆。 */
 export interface MatchEvidence {
   groupIndex: number; termIndex: number; keyword: string; matchedKeyword: string;
   kind: 'title' | 'post'; floor?: number; postId?: number; snippet: string; url: string;
+  communityAlias?: CommunityAlias;
+  context?: string;
 }
 /* 兼容旧的首次命中字段；新查询补充各词证据，短路后未读内容不宣称已匹配。 */
 export interface Match {
@@ -82,6 +95,8 @@ export interface Match {
   snippet: string;
   url: string;
   evidence?: MatchEvidence[];
+  candidate?: true;
+  candidatePriority?: number;
 }
 /* 目录、置顶等资源的读取问题；单个主题的失败另存于 topics 表。 */
 export interface Issue { resource: string; code: string; message: string }
@@ -111,7 +126,7 @@ export interface Job {
   };
 }
 /* pending 等待领取，working 正在读取；其余状态记录命中、无匹配、失败或超出范围。 */
-export type TopicState = 'pending' | 'working' | 'matched' | 'no_match' | 'error' | 'out_of_scope';
+export type TopicState = 'pending' | 'working' | 'matched' | 'candidate' | 'no_match' | 'error' | 'out_of_scope';
 /* 当前轮次的主题总数及各处理状态的数量。 */
 export type Counts = Record<TopicState, number> & { total: number };
 
@@ -146,5 +161,8 @@ export function parseOptions(input: unknown): SearchOptions {
   if (typeof requestsPerSecond !== 'number' || !Number.isFinite(requestsPerSecond) || requestsPerSecond < 1 || requestsPerSecond > 50)
     throw new ScanError('INPUT', '每秒请求数应为 1–50');
   if (v.caseSensitive !== undefined && typeof v.caseSensitive !== 'boolean') throw new ScanError('INPUT', '大小写选项必须是布尔值');
-  return { keyword, ...(query ? { query } : {}), boardIds: [...new Set(boardIds)], concurrency, requestsPerSecond, caseSensitive: v.caseSensitive === true };
+  if (v.includeCommunityAliases !== undefined && typeof v.includeCommunityAliases !== 'boolean')
+    throw new ScanError('INPUT', '社区别称选项必须是布尔值');
+  return { keyword, ...(query ? { query } : {}), boardIds: [...new Set(boardIds)], concurrency, requestsPerSecond,
+    caseSensitive: v.caseSensitive === true, ...(v.includeCommunityAliases === true ? { includeCommunityAliases: true } : {}) };
 }

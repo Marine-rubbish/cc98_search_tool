@@ -1,7 +1,9 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
-import type { Board, Counts, DirectoryCursor, Job, Match, SearchOptions, Session, Topic, TopicState } from './types.js';
+import type { Board, CommunityAlias, Counts, DirectoryCursor, Job, Match, SearchOptions, Session, Topic, TopicState } from './types.js';
+import { queryKey } from './query.js';
 import { ScanError } from './types.js';
+import type { SummaryReport, SummaryStep } from './summary-runner.js';
 
 /*
  * 用 SQLite 保存任务、每轮扫描记录和主题处理状态。
@@ -23,7 +25,18 @@ export class Store {
         result TEXT, error TEXT, PRIMARY KEY(job, run, id)
       );
       CREATE INDEX IF NOT EXISTS topic_state ON topics(job, run, state);
+      CREATE TABLE IF NOT EXISTS community_alias_evidence (
+        account TEXT NOT NULL, site TEXT NOT NULL, board INTEGER NOT NULL, company TEXT NOT NULL,
+        alias_key TEXT NOT NULL, topic INTEGER NOT NULL, alias TEXT NOT NULL, source TEXT NOT NULL, url TEXT NOT NULL,
+        PRIMARY KEY(account, site, board, company, alias_key, topic)
+      );
+      CREATE TABLE IF NOT EXISTS summary_reports (job TEXT, run INTEGER, data TEXT NOT NULL, PRIMARY KEY(job, run));
+      CREATE TABLE IF NOT EXISTS summary_steps (
+        job TEXT, run INTEGER, step TEXT, data TEXT NOT NULL, PRIMARY KEY(job, run, step)
+      );
     `);
+    this.db.prepare(`UPDATE summary_reports SET data=json_set(data, '$.status', 'paused', '$.message', '服务已重启，可以继续生成')
+      WHERE json_extract(data, '$.status')='running'`).run();
     /* 旧进程的请求已丢失；保留运行意图，等待同账号扩展连接后继续原轮次。 */
     for (const job of this.list()) {
       const interrupted = ['running', 'waiting_connection', 'waiting_login'].includes(job.status);
@@ -186,14 +199,41 @@ export class Store {
   }
 
   /* 写回主题信息、处理结论和可选命中或错误；中断时也可放回 pending。 */
-  finishTopic(job: Job, topic: Topic, state: TopicState, result?: Match, error?: string) {
-    this.db.prepare('UPDATE topics SET data=?,state=?,result=?,error=? WHERE job=? AND run=? AND id=?')
-      .run(JSON.stringify(topic), state, result ? JSON.stringify(result) : null, error ?? null, job.id, job.run, topic.id);
+  finishTopic(job: Job, topic: Topic, state: TopicState, result?: Match, error?: string, aliases: CommunityAlias[] = []) {
+    if (aliases.length) this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('UPDATE topics SET data=?,state=?,result=?,error=? WHERE job=? AND run=? AND id=?')
+        .run(JSON.stringify(topic), state, result ? JSON.stringify(result) : null, error ?? null, job.id, job.run, topic.id);
+      if (aliases.length) {
+        const insert = this.db.prepare(`INSERT OR IGNORE INTO community_alias_evidence
+          (account,site,board,company,alias_key,topic,alias,source,url) VALUES(?,?,?,?,?,?,?,?,?)`);
+        for (const alias of aliases) insert.run(job.session.accountId, job.session.forumBase, topic.boardId!, alias.company,
+          queryKey(alias.alias), topic.id, alias.alias, alias.source, alias.url!);
+        this.db.exec('COMMIT');
+      }
+    } catch (error) {
+      if (aliases.length) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  communityAliases(session: Session, boards: number[], companies: string[]): CommunityAlias[] {
+    if (!companies.length) return [];
+    const rows = this.db.prepare(`WITH ranked AS (
+      SELECT board,company,alias,source,url,
+        COUNT(*) OVER (PARTITION BY board,company,alias_key) AS support,
+        ROW_NUMBER() OVER (PARTITION BY board,company,alias_key ORDER BY topic DESC) AS position
+      FROM community_alias_evidence WHERE account=? AND site=?
+        AND board IN (${boards.map(() => '?').join(',')}) AND company IN (${companies.map(() => '?').join(',')})
+    ) SELECT board,company,alias,source,url FROM ranked WHERE position=1 ORDER BY support DESC, board, company, alias`)
+      .all(session.accountId, session.forumBase, ...boards, ...companies);
+    return rows.map(row => ({ boardId: Number(row.board), company: String(row.company), alias: String(row.alias),
+      source: String(row.source), url: String(row.url) }));
   }
 
   /* 统计本轮各状态的主题数；未出现的状态补零，方便页面直接显示。 */
   counts(job: Job): Counts {
-    const counts: Counts = { total: 0, pending: 0, working: 0, matched: 0, no_match: 0, error: 0, out_of_scope: 0 };
+    const counts: Counts = { total: 0, pending: 0, working: 0, matched: 0, candidate: 0, no_match: 0, error: 0, out_of_scope: 0 };
     const rows = this.db.prepare('SELECT state,COUNT(*) AS n FROM topics WHERE job=? AND run=? GROUP BY state').all(job.id, job.run);
     for (const row of rows) {
       counts[row.state as TopicState] = Number(row.n);
@@ -206,6 +246,56 @@ export class Store {
   results(job: Job, from = 0, limit = 100, run = job.run): Match[] {
     return this.db.prepare(`SELECT result FROM topics WHERE job=? AND run=? AND state='matched' ORDER BY id LIMIT ? OFFSET ?`)
       .all(job.id, run, limit, from).map(row => JSON.parse(String(row.result)));
+  }
+
+  candidates(job: Job, from = 0, limit = 100): Match[] {
+    return this.db.prepare(`SELECT result FROM topics WHERE job=? AND run=? AND state='candidate'
+      ORDER BY json_extract(result,'$.candidatePriority') DESC, id LIMIT ? OFFSET ?`)
+      .all(job.id, job.run, limit, from).map(row => JSON.parse(String(row.result)));
+  }
+
+  summaryTopicIds(job: Job): number[] {
+    return this.db.prepare("SELECT id FROM topics WHERE job=? AND run=? AND state='matched' ORDER BY id")
+      .all(job.id, job.run).map(row => Number(row.id));
+  }
+
+  summaryMatches(job: Job, topicIds: number[]): Match[] {
+    return this.db.prepare(`SELECT result FROM topics WHERE job=? AND run=? AND state='matched'
+      AND id IN (${topicIds.map(() => '?').join(',')}) ORDER BY id`)
+      .all(job.id, job.run, ...topicIds).map(row => JSON.parse(String(row.result)));
+  }
+
+  summaryReport(jobId: string, run: number): SummaryReport | undefined {
+    const row = this.db.prepare('SELECT data FROM summary_reports WHERE job=? AND run=?').get(jobId, run);
+    return row && JSON.parse(String(row.data));
+  }
+
+  saveSummaryReport(report: SummaryReport) {
+    this.db.prepare('INSERT OR REPLACE INTO summary_reports VALUES (?, ?, ?)')
+      .run(report.job.id, report.job.run, JSON.stringify(report));
+  }
+
+  summaryStep(job: Job, step: string): SummaryStep | undefined {
+    const row = this.db.prepare('SELECT data FROM summary_steps WHERE job=? AND run=? AND step=?').get(job.id, job.run, step);
+    return row && JSON.parse(String(row.data));
+  }
+
+  summaryBatches(job: Job): SummaryStep[] {
+    return this.db.prepare("SELECT data FROM summary_steps WHERE job=? AND run=? AND step LIKE 'batch/%' ORDER BY rowid")
+      .all(job.id, job.run).map(row => JSON.parse(String(row.data)));
+  }
+
+  commitSummaryStep(report: SummaryReport, step: string, result: SummaryStep) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.prepare('INSERT INTO summary_steps VALUES (?, ?, ?, ?)')
+        .run(report.job.id, report.job.run, step, JSON.stringify(result));
+      this.saveSummaryReport(report);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   /* 返回本轮读取失败的主题及原因；版面级问题另存于 job.issues。 */

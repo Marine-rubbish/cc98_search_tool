@@ -19,6 +19,7 @@ async function main() {
       preset: { type: 'string' }, concurrency: { type: 'string' }, rate: { type: 'string' },
       from: { type: 'string' }, limit: { type: 'string' }, topics: { type: 'string' },
       'case-sensitive': { type: 'boolean' },
+      'community-aliases': { type: 'boolean' },
       'query-file': { type: 'string' },
       help: { type: 'boolean' },
     },
@@ -42,6 +43,7 @@ async function main() {
     output({ commands: ['start [--port 9876]', 'doctor', 'boards', 'search "关键词" --preset employment [--concurrency 20]',
       'search "关键词" --boards 235,459 [--rate 10] [--case-sensitive]', 'search "关键词" --preset all',
       'suggest "字节 杭州 Linux C++" [--case-sensitive]', 'search --query-file query.json --preset employment',
+      'search "华为" --preset employment --community-aliases',
       'status [任务ID]', 'results 任务ID [--from 0 --limit 100]', 'export 任务ID',
       'pause 任务ID', 'cancel 任务ID', 'resume 任务ID [--topics 5557650]', 'history 任务ID'], dataDir });
     return;
@@ -84,7 +86,8 @@ async function main() {
     else if (!values.preset || values.preset === 'employment') boardIds = [235, 459];
     else throw new Error('版面预设仅支持 employment 或 all');
     return output(await request('jobs', { ...(query ? { query } : { keyword: argument }), boardIds, concurrency: Number(values.concurrency ?? 20),
-      requestsPerSecond: Number(values.rate ?? 10), caseSensitive: values['case-sensitive'] ?? false }));
+      requestsPerSecond: Number(values.rate ?? 10), caseSensitive: values['case-sensitive'] ?? false,
+      includeCommunityAliases: values['community-aliases'] ?? false }));
   }
   if (['results', 'export', 'cancel', 'pause', 'resume', 'history'].includes(command)) {
     if (!argument) throw new Error('请提供任务 ID');

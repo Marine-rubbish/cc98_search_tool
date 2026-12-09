@@ -1,10 +1,14 @@
 import { Store } from './store.js';
 import { Site, topicUrl } from './site.js';
 import { RequestPool, wait } from './pool.js';
-import { compileQuery, type CompiledQuery } from './matcher.js';
+import { compileQuery, visibleText, type CompiledQuery } from './matcher.js';
+import { companyQuery, createPublicAliasSearch, extractCommunityAliases, queryCompanies, snapshotAliases } from './community-aliases.js';
+import { queryKey } from './query.js';
 import { sameTopic, TopicVerifier } from './topic-verifier.js';
 import { errorInfo, ScanError } from './types.js';
-import type { Board, Job, Match, MatchEvidence, SearchOptions, Topic, Transport } from './types.js';
+import type { Board, CommunityAlias, Job, Match, MatchEvidence, SearchOptions, Topic, Transport } from './types.js';
+
+interface TopicConclusion { match?: Match; aliases: CommunityAlias[] }
 
 /*
  * 组织一次完整搜索：读取版面目录、发现主题、并发扫描楼层并持久化结果。
@@ -16,7 +20,7 @@ export class Scanner {
   private starting = false;
 
   /* 注入持久化存储和浏览器传输；Scanner 不直接依赖 SQLite 或 WebSocket 细节。 */
-  constructor(readonly store: Store, private transport: Transport) {
+  constructor(readonly store: Store, private transport: Transport, private publicAliases = createPublicAliasSearch()) {
     this.transport.onSession(session => this.resumeDesired(session));
   }
 
@@ -54,6 +58,13 @@ export class Scanner {
         if (!b || b.canEntry === false) throw new ScanError('INPUT', `版面 ${id} 不可访问或不在目录中`);
         return b;
       });
+      if (options.includeCommunityAliases) {
+        const query = companyQuery(options);
+        const companies = queryCompanies(query);
+        const learned = this.store.communityAliases(session, options.boardIds, companies);
+        const publicAliases = await this.publicAliases(companies.filter(company => !learned.some(alias => alias.company === company)));
+        options = { ...options, query, communityAliases: snapshotAliases(companies, [...learned, ...publicAliases]) };
+      }
       /* 目录读取期间可能切换账号或标签页，创建任务前再核对一次会话。 */
       const current = this.requireSession();
       if (current.accountId !== session.accountId || current.forumBase !== session.forumBase)
@@ -228,13 +239,13 @@ export class Scanner {
       if (info.pause) fatal(error);
       persist();
     };
-    const verifier = new TopicVerifier(site, signal, job.options.concurrency,
-      (topic, match) => {
-        this.store.finishTopic(job, topic, match ? 'matched' : 'no_match', match);
+    const verifier = new TopicVerifier<TopicConclusion>(site, signal, job.options.concurrency,
+      (topic, conclusion) => {
+        this.finishConclusion(job, topic, conclusion);
         persist();
       },
-      async (topic, match) => {
-        await this.verifyTopic(job, topic, site, signal, query, true, match);
+      async (topic, conclusion) => {
+        await this.verifyTopic(job, topic, site, signal, query, true, conclusion);
         persist();
       },
       topicFailed);
@@ -366,7 +377,7 @@ export class Scanner {
   }
 
   /* 字段齐全的短帖复用目录基线，省去首次详情；其他主题仍先读取最新详情。 */
-  private async scanTopic(job: Job, candidate: Topic, site: Site, signal: AbortSignal, query: CompiledQuery, verifier: TopicVerifier) {
+  private async scanTopic(job: Job, candidate: Topic, site: Site, signal: AbortSignal, query: CompiledQuery, verifier: TopicVerifier<TopicConclusion>) {
     const title = query.createState();
     title.feed(candidate.title, 'plain');
     const fromDirectory = Number.isSafeInteger(candidate.replyCount) && candidate.replyCount >= 0 &&
@@ -379,7 +390,7 @@ export class Scanner {
 
   /* 使用已有元数据扫描主题；目录基线下的结论必须先经过批量或详情核对。 */
   private async scanTopicWithMetadata(
-    job: Job, topic: Topic, site: Site, signal: AbortSignal, query: CompiledQuery, fromDirectory = false, verifier?: TopicVerifier,
+    job: Job, topic: Topic, site: Site, signal: AbortSignal, query: CompiledQuery, fromDirectory = false, verifier?: TopicVerifier<TopicConclusion>,
   ): Promise<void> {
     signal.throwIfAborted();
     const board = job.boards.find(b => b.id === topic.boardId);
@@ -393,20 +404,43 @@ export class Scanner {
       url: topicUrl(job.session.forumBase, topic.id, floor),
     });
 
-    const state = query.createState(), evidence: MatchEvidence[] = [];
+    const state = query.createState(board.id), evidence: MatchEvidence[] = [];
+    const possible = new Map<string, MatchEvidence>();
+    const learned = new Map<string, CommunityAlias>();
+    const companies = job.options.includeCommunityAliases ? queryCompanies(job.options.query) : [];
     let firstMatch: Match | undefined;
     /* 每个主题独立累计证据，只有整个表达式成立才交给核对与持久化。 */
     const matchSegment = (source: string, format: 'plain' | 'ubb' | 'markdown', floor?: number, postId?: number): Match | undefined => {
-      for (const hit of state.feed(source, format)) {
+      const content = visibleText(source, format);
+      if (companies.length && learned.size < 12) {
+        /* 引用仍可搜索。别称依据只从当前作者的文本学习。 */
+        const unquoted = format === 'ubb' ? source.replace(/\[(quote|quotex)(?:[=\s][^\]]*)?\][\s\S]*?\[\/\1\]/gi, '\n')
+          : format === 'markdown' ? source.replace(/^(?: {0,3}>.*(?:\r?\n|$))+/gm, '\n')
+            .replace(/<blockquote\b[^>]*>[\s\S]*?<\/blockquote>/gi, '\n') : source;
+        for (const alias of extractCommunityAliases(source === unquoted ? content : visibleText(unquoted, format), companies)) {
+          const key = JSON.stringify([alias.company, queryKey(alias.alias)]);
+          if (!learned.has(key)) learned.set(key, { ...alias, boardId: board.id, url: topicUrl(job.session.forumBase, topic.id, floor) });
+          if (learned.size >= 12) break;
+        }
+      }
+      for (const hit of state.feedVisible(content)) {
         const match = makeMatch(hit.snippet, floor, postId);
+        const item: MatchEvidence = { ...hit, kind: match.kind, floor, postId, url: match.url };
+        const key = hit.groupIndex + ':' + hit.termIndex;
+        if (hit.communityAlias) {
+          const previous = possible.get(key);
+          if (!previous || (!previous.context && item.context)) possible.set(key, item);
+          continue;
+        }
+        possible.delete(key);
         firstMatch ??= match;
-        if (job.options.query) evidence.push({ ...hit, kind: match.kind, floor, postId, url: match.url });
+        if (job.options.query) evidence.push(item);
       }
       if (state.satisfied() && firstMatch) return { ...firstMatch, ...(job.options.query ? { evidence } : {}) };
     };
     /* 最新标题已满足整个条件时无需读取正文，部分满足的交集继续读取楼层。 */
     const title = matchSegment(topic.title, 'plain');
-    if (title) { this.store.finishTopic(job, topic, 'matched', title); return; }
+    if (title) { this.finishConclusion(job, topic, { match: title, aliases: [...learned.values()] }); return; }
     const seen = new Map<number, number>();
     let lastFloor = 0;
     let pendingMatch: Match | undefined;
@@ -453,13 +487,26 @@ export class Scanner {
     }
 
     signal.throwIfAborted();
-    if (fromDirectory && verifier?.add(topic, pendingMatch)) return;
-    await this.verifyTopic(job, topic, site, signal, query, fromDirectory, pendingMatch);
+    if (!pendingMatch && possible.size && state.satisfied(true)) {
+      const weak = [...possible.values()].sort((a, b) => Number(!!b.context) - Number(!!a.context));
+      const primary = weak[0]!;
+      pendingMatch = { ...makeMatch(primary.snippet, primary.floor, primary.postId), candidate: true,
+        candidatePriority: Number(!!primary.context), evidence: [...evidence, ...weak] };
+    }
+    const conclusion = { match: pendingMatch, aliases: [...learned.values()] };
+    if (fromDirectory && verifier?.add(topic, conclusion)) return;
+    await this.verifyTopic(job, topic, site, signal, query, fromDirectory, conclusion);
+  }
+
+  private finishConclusion(job: Job, topic: Topic, conclusion?: TopicConclusion) {
+    const match = conclusion?.match;
+    this.store.finishTopic(job, topic, match?.candidate ? 'candidate' : match ? 'matched' : 'no_match',
+      match, undefined, conclusion?.aliases);
   }
 
   /* 单条、来源不明或目录异常时逐帖核对；有变化只回退重扫一次。 */
   private async verifyTopic(
-    job: Job, topic: Topic, site: Site, signal: AbortSignal, query: CompiledQuery, fromDirectory: boolean, pendingMatch?: Match,
+    job: Job, topic: Topic, site: Site, signal: AbortSignal, query: CompiledQuery, fromDirectory: boolean, conclusion: TopicConclusion | undefined,
   ) {
     const after = await site.topic(topic.id);
     signal.throwIfAborted();
@@ -468,6 +515,6 @@ export class Scanner {
       if (fromDirectory) return this.scanTopicWithMetadata(job, after, site, signal, query);
       throw new ScanError('CHANGED', '主题在读取期间发生变化，需要恢复复查');
     }
-    this.store.finishTopic(job, after, pendingMatch ? 'matched' : 'no_match', pendingMatch);
+    this.finishConclusion(job, after, conclusion);
   }
 }

@@ -37,6 +37,7 @@
         <p id="scopeHint" class="muted">就业组合：求职广场、实习兼职。</p>
         <div class="settings"><label for="concurrency">并发数<input id="concurrency" type="number" value="20" min="1" max="20" required></label><label for="rate">每秒请求数<input id="rate" type="number" value="10" min="1" max="50" required></label></div>
         <label class="check"><input id="caseSensitive" type="checkbox">区分英文大小写</label>
+        <label class="check"><input id="communityAliases" type="checkbox">自动搜索公司社区别称</label>
         <button id="start" class="primary" type="submit" disabled>开始搜索 <span>↗</span></button>
         <p class="muted small">扫描所选版面的全部历史主题。满足完整条件后停止继续读取该帖。</p>
       </form>
@@ -51,7 +52,8 @@
         <p id="progress" class="muted"></p><p id="coverage" class="coverage"></p>
         <details id="failurePanel" hidden><summary>查看读取问题</summary><ul id="failures"></ul></details>
         <section id="summaryPanel" class="summary-panel" aria-label="AI 总结" hidden>
-          <button type="button" id="summarize" class="secondary" aria-describedby="summaryHint" disabled>AI 总结</button>
+          <button type="button" id="summarize" class="secondary" aria-describedby="summaryHint" disabled>生成全量摘要</button>
+          <button type="button" id="pauseSummary" class="secondary" hidden>暂停摘要</button>
           <p id="summaryHint" class="muted">生成摘要时会将查询词、帖子标题、版面和选中的楼层文字发送至 DeepSeek。</p>
           <p id="summaryStatus" role="status" class="muted" hidden></p>
           <div id="summaryResult" hidden>
@@ -59,17 +61,26 @@
             <p id="summaryUsage" class="muted" hidden></p>
             <ul id="summaryItems"></ul>
           </div>
-          <button type="button" id="summarizeDetailed" class="secondary" aria-describedby="summaryHint" hidden>生成详细总结</button>
-          <p id="detailedStatus" role="status" class="muted summary-error" hidden></p>
+          <details id="summaryReadIssues" hidden>
+            <summary>查看摘要读取问题</summary>
+            <ul id="summaryFailures"></ul>
+          </details>
           <details id="detailedResult" hidden>
-            <summary>详细总结</summary>
+            <summary>查看详细报告</summary>
             <p id="detailedCoverage" class="muted"></p>
             <p id="detailedUsage" class="muted" hidden></p>
             <div id="detailedItems"></div>
             <button type="button" id="exportDetailed" class="secondary">下载 Markdown</button>
           </details>
         </section>
-        <div id="results"></div><p id="noResults" class="muted"></p><button id="more" class="secondary" hidden>加载更多</button>
+        <p id="aliasScope" class="muted" hidden></p>
+        <div id="results"></div><p id="noResults" class="muted"></p>
+        <details id="candidatePanel" hidden>
+          <summary id="candidateHeading">社区别称候选</summary>
+          <div id="candidates"></div>
+          <p id="candidateCoverage" class="muted"></p>
+        </details>
+        <button id="more" class="secondary" hidden>加载更多</button>
       </div>
     </section>
   </div>

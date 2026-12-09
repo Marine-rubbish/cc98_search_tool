@@ -2,7 +2,7 @@ import type { Site } from './site.js';
 import type { Match, Topic } from './types.js';
 import { errorInfo } from './types.js';
 
-interface PendingTopic { topic: Topic; match?: Match }
+interface PendingTopic<T> { topic: Topic; match?: T }
 
 /* 目录和详情共用同一套基线比较；无法据此识别不改变这些字段的旧楼层编辑。 */
 export function sameTopic(before: Topic, after: Topic) {
@@ -14,9 +14,9 @@ export function sameTopic(before: Topic, after: Topic) {
  * 暂存已读正文的短帖结论，以一次新目录请求核对同页主题。
  * 只保存基线和可选片段，数据库仍为 working；调用方在达到上限时暂停领取。
  */
-export class TopicVerifier {
-  private queued: PendingTopic[] = [];
-  private outstanding = new Set<PendingTopic>();
+export class TopicVerifier<T = Match> {
+  private queued: PendingTopic<T>[] = [];
+  private outstanding = new Set<PendingTopic<T>>();
   private flushing?: Promise<void>;
   private room?: Promise<void>;
   private wakeRoom?: () => void;
@@ -25,8 +25,8 @@ export class TopicVerifier {
     private site: Site,
     private signal: AbortSignal,
     private concurrency: number,
-    private accept: (topic: Topic, match?: Match) => void,
-    private fallback: (topic: Topic, match?: Match) => Promise<void>,
+    private accept: (topic: Topic, match?: T) => void,
+    private fallback: (topic: Topic, match?: T) => Promise<void>,
     private failed: (topic: Topic, error: unknown) => void,
   ) {}
 
@@ -50,13 +50,13 @@ export class TopicVerifier {
   /* 主动停止后也须等后台核对退出，再释放未确认项。 */
   async settled() { await this.flushing; }
 
-  private finished(entry: PendingTopic) {
+  private finished(entry: PendingTopic<T>) {
     this.outstanding.delete(entry);
     if (!this.full()) this.wakeRoom?.();
   }
 
   /* 缺失或无效来源的旧记录、置顶主题继续逐帖核对。 */
-  add(topic: Topic, match?: Match) {
+  add(topic: Topic, match?: T) {
     const page = topic.directoryPage;
     if (!page || page.boardId !== topic.boardId || !Number.isSafeInteger(page.boardId) || page.boardId <= 0 ||
         !Number.isSafeInteger(page.from) || page.from < 0 ||
@@ -70,7 +70,7 @@ export class TopicVerifier {
   /* 所有调用者等待同一次核对；先截取快照，迟到的正文只能进入下一批。 */
   flush(): Promise<void> {
     if (this.flushing) return this.flushing;
-    const groups = new Map<string, PendingTopic[]>();
+    const groups = new Map<string, PendingTopic<T>[]>();
     for (const entry of this.queued.splice(0)) {
       const page = entry.topic.directoryPage!;
       const key = `${page.boardId}:${page.from}:${page.size}`;
@@ -113,7 +113,7 @@ export class TopicVerifier {
     return this.flushing;
   }
 
-  private async verifyGroup(group: PendingTopic[]) {
+  private async verifyGroup(group: PendingTopic<T>[]) {
     let topics: Map<number, Topic> | undefined;
     if (group.length > 1) {
       const source = group[0]!.topic.directoryPage!;

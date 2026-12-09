@@ -8,8 +8,9 @@ import { Store } from './store.js';
 import { Scanner } from './scanner.js';
 import { parseOptions, errorInfo, ScanError } from './types.js';
 import { suggestQuery } from './dictionary.js';
-import { createSummarizer, summaryStatuses, summaryTopicLimit, type SummaryMode, type SummaryOptions } from './summarizer.js';
-import type { Transport } from './types.js';
+import { createSummarizer, summaryBatchSize, type SummaryOptions } from './summarizer.js';
+import { SummaryRunner } from './summary-runner.js';
+import type { CommunityAlias, Transport } from './types.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -58,6 +59,7 @@ async function readDeepSeekKey(dataDir: string): Promise<string | undefined> {
  */
 export async function startServer(options: {
   port?: number; dataDir?: string; transport?: Transport; token?: string; summary?: SummaryOptions;
+  publicAliasSearch?: (companies: string[]) => Promise<CommunityAlias[]>;
 } = {}) {
   const dataDir = resolve(options.dataDir ?? resolve(root, '.cc98'));
   await mkdir(dataDir, { recursive: true, mode: 0o700 });
@@ -76,13 +78,12 @@ export async function startServer(options: {
   let store: Store;
   let origin = '';
   let scanner: Scanner;
+  let reports: SummaryRunner;
   const server = createServer((req, res) => { void handle(req, res); });
   const bridge = new Bridge(server, secret);
   const transport = options.transport ?? bridge;
   const apiKey = options.summary?.apiKey ?? (process.env.DEEPSEEK_API_KEY?.trim() || await readDeepSeekKey(dataDir));
   const summarizer = createSummarizer(transport, { ...options.summary, apiKey });
-  const summaryShutdown = new AbortController();
-  let pendingSummary: { jobId: string; run: number; mode: SummaryMode; result: ReturnType<typeof summarizer.generate> } | undefined;
 
   /* 为任务详情补充当前轮次计数和主题级失败项。 */
   const summary = (id: string) => {
@@ -126,6 +127,7 @@ export async function startServer(options: {
             busy: scanner.busy(),
             defaultConcurrency: 20,
             summaryEnabled: summarizer.enabled,
+            summaryBatchSize,
           });
         }
         if (req.method === 'GET' && path === '/api/boards') return json(res, await scanner.boards());
@@ -141,41 +143,33 @@ export async function startServer(options: {
           const job = store.get(id);
           if (req.method === 'GET' && !action) return json(res, summary(id));
           if (req.method === 'GET' && action === 'history') return json(res, store.history(job));
+          if (req.method === 'GET' && action === 'summarize') {
+            const run = numberParam(url.searchParams.get('run'), job.run, Number.MAX_SAFE_INTEGER);
+            return json(res, url.searchParams.get('result') === '1' ? reports.result(id, run) : reports.status(id, run));
+          }
           if (req.method === 'POST' && action === 'summarize') {
-            const input = await body(req) as { run?: unknown; mode?: unknown } | null;
+            const input = await body(req) as { run?: unknown; action?: unknown; mode?: unknown } | null;
             const run = input?.run;
-            const mode = input?.mode === undefined ? 'short' : input.mode;
             if (typeof run !== 'number' || !Number.isSafeInteger(run) || run < 1)
               throw new ScanError('INPUT', '请提供要总结的任务轮次');
-            if (mode !== 'short' && mode !== 'detailed')
-              throw new ScanError('INPUT', '无效的摘要模式');
-            const ensureCurrent = () => {
-              const current = store.get(id);
-              if (current.run !== run || !summaryStatuses.has(current.status))
-                throw new ScanError('BUSY', '任务轮次已更新或仍在扫描，请刷新结果后再生成摘要');
-              return current;
-            };
-            const current = ensureCurrent();
-            if (pendingSummary) {
-              if (pendingSummary.jobId !== id || pendingSummary.run !== run || pendingSummary.mode !== mode)
-                throw new ScanError('BUSY', '有摘要正在生成，请稍后重试');
-              return json(res, await pendingSummary.result);
-            }
-            const total = store.counts(current).matched;
-            if (!total) throw new ScanError('SUMMARY_NO_EVIDENCE', '当前轮次没有命中主题');
-            const matches = store.results(current, 0, summaryTopicLimit);
-            const result = summarizer.generate(current, matches, total, ensureCurrent, summaryShutdown.signal, mode);
-            pendingSummary = { jobId: id, run, mode, result };
-            try { return json(res, await result); }
-            finally { pendingSummary = undefined; }
+            if (input?.mode !== undefined) throw new ScanError('INPUT', '请刷新搜索页后使用全量摘要');
+            if (input?.action === 'pause') return json(res, await reports.pause(id, run));
+            if (input?.action !== undefined && input.action !== 'start' && input.action !== 'retry')
+              throw new ScanError('INPUT', '无效的摘要操作');
+            const status = reports.start(store.get(id), run, input?.action === 'retry');
+            return json(res, status, status?.status === 'completed' ? 200 : 202);
           }
           if (req.method === 'GET' && (action === 'results' || action === 'export')) {
             const from = numberParam(url.searchParams.get('from'), 0, Number.MAX_SAFE_INTEGER);
             /* SQLite 的 LIMIT -1 表示不限制条数，用于完整导出当前轮次。 */
             const limit = action === 'export' ? -1 : numberParam(url.searchParams.get('limit'), 100, 1000);
             if (action === 'export') res.setHeader('Content-Disposition', `attachment; filename="cc98-${id}.json"`);
-            return json(res, { job: summary(id), results: store.results(job, action === 'export' ? 0 : from, limit),
-              total: store.counts(job).matched, from: action === 'export' ? 0 : from });
+            const offset = action === 'export' ? 0 : from;
+            const candidateFrom = action === 'export' ? 0 : numberParam(url.searchParams.get('candidateFrom'), from, Number.MAX_SAFE_INTEGER);
+            const state = summary(id);
+            return json(res, { job: state, results: store.results(job, offset, limit),
+              total: state.counts.matched, from: offset,
+              candidates: store.candidates(job, candidateFrom, limit), candidateTotal: state.counts.candidate, candidateFrom });
           }
           if (req.method === 'POST' && (action === 'cancel' || action === 'pause')) return json(res, await scanner.cancel(id, action === 'pause'));
           if (req.method === 'POST' && action === 'resume')
@@ -219,14 +213,15 @@ export async function startServer(options: {
     server.close();
     throw error;
   }
-  scanner = new Scanner(store, transport);
+  scanner = new Scanner(store, transport, options.publicAliasSearch);
+  reports = new SummaryRunner(store, summarizer);
   /* CLI 通过该文件发现服务地址并携带同一配对码调用 API。 */
   await writeFile(resolve(dataDir, 'server.json'), JSON.stringify({ origin, token: secret, pid: process.pid }), { mode: 0o600 });
   return {
     origin, token: secret, store, scanner, bridge,
     /* 按扫描器、桥、HTTP、数据库的顺序释放资源，活动任务会先落盘为暂停。 */
     async close() {
-      summaryShutdown.abort(new ScanError('SUMMARY_DISABLED', '本地服务正在关闭'));
+      await reports.close();
       await scanner.shutdown();
       await bridge.close();
       await new Promise<void>((done, reject) => { server.close(error => error ? reject(error) : done()); server.closeIdleConnections(); });

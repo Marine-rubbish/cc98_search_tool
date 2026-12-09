@@ -5,8 +5,8 @@ const $ = id => document.getElementById(id);
 let token, boards = [], selected = new Set([235, 459]), jobId = '', shown = 100, previousConnected = false, pollingError;
 const activeStatuses = new Set(['running', 'waiting_connection', 'waiting_login']);
 const summaryStatuses = new Set(['finished_unverified', 'partial', 'paused', 'cancelled']);
-const summaries = new Map();
-let summaryEnabled = false, summaryConnected = false, summaryJob, drawSequence = 0;
+const summaryReports = new Map();
+let summaryEnabled = false, summaryConnected = false, summaryJob, drawSequence = 0, summaryBatchSize = 20;
 const drawnSummaries = new Map();
 const labels = {
   running: '扫描中',
@@ -68,39 +68,65 @@ async function loadBoards() {
   drawBoards();
 }
 
-function summaryState(job, mode) {
-  if (!job) return;
-  const state = summaries.get(`${job.id}:${mode}`);
-  return state?.run === job.run ? state : undefined;
+function reportPath(job) {
+  return `jobs/${job.id}/summarize?run=${job.run}`;
 }
 
 function drawSummary() {
   const job = summaryJob?.id === jobId ? summaryJob : undefined;
   $('summaryPanel').hidden = !job;
-  const eligible = job && job.total > 0 && summaryStatuses.has(job.status);
-  const current = eligible ? summaryState(job, 'short') : undefined;
-  const detailed = eligible ? summaryState(job, 'detailed') : undefined;
-  const canGenerate = eligible && summaryEnabled && summaryConnected && !current?.pending && !detailed?.pending;
-  $('summarize').disabled = !canGenerate;
-  $('summarize').textContent = current?.pending ? '正在生成…' : current?.result ? '重新生成短摘要' : 'AI 总结';
-  $('summarizeDetailed').hidden = !current?.result;
-  $('summarizeDetailed').disabled = !canGenerate;
-  $('summarizeDetailed').textContent = detailed?.pending ? '正在生成详细总结…' :
-    detailed?.result ? '重新生成详细总结' : '生成详细总结';
+  const report = job?.report;
+  const eligible = job && (report || (job.total > 0 && summaryStatuses.has(job.status)));
+  const running = report?.status === 'running';
+  const complete = report?.status === 'completed';
+  const needsForum = !report || report.processed < report.total;
+  $('summarize').hidden = running || complete;
+  $('summarize').disabled = !eligible || !summaryEnabled || (needsForum && !summaryConnected) || !!job?.pending;
+  $('summarize').textContent = job?.pending ? '正在提交…' : report?.needsRetry ? '确认重试本批' : report ? '继续生成摘要' : '生成全量摘要';
+  $('pauseSummary').hidden = !running;
+  $('pauseSummary').disabled = !!job?.pending;
   $('summaryHint').hidden = !eligible;
+  if (eligible) {
+    const total = report?.total ?? job.total;
+    $('summaryHint').textContent = `目标 ${total} 个命中主题 · 至少 ${Math.ceil(total / summaryBatchSize)} 批取材。生成时会向 DeepSeek 发送查询词和选中的楼层材料，并按用量计费。`;
+  }
+  const progress = report && `已处理 ${report.processed} / ${report.total} 个主题 · ${report.batches} 批 · ${report.failed} 个回读失败`;
   const message = !job ? '' :
+    job.error || (running ? `${progress} · ${report.processed === report.total ? '正在合并结论' : '正在分批生成'}` :
+    report?.message ? `${progress} · ${report.message}${report.needsRetry ? ' · 上批请求可能已计费' : ''}` :
+    complete ? (job.result ? '' : '正在读取已保存的报告…') :
     !summaryStatuses.has(job.status) ? '扫描结束或停止后，可以总结已有命中。' :
     !job.total ? '这个任务还没有可总结的命中。' :
-    current?.pending ? '正在回读楼层并生成摘要…' : current?.error ||
-      (!summaryEnabled ? '请在数据目录（默认 .cc98）的 deepseek-key 文件中填入 DeepSeek API Key，然后重启本地服务。' :
-        !summaryConnected ? '请先连接已登录 CC98 的浏览器扩展。' : '');
+    !summaryEnabled ? '请在数据目录（默认 .cc98）的 deepseek-key 文件中填入 DeepSeek API Key，然后重启本地服务。' :
+    needsForum && !summaryConnected ? '请先连接已登录 CC98 的浏览器扩展。' : '');
   $('summaryStatus').hidden = !message;
   if ($('summaryStatus').textContent !== message) $('summaryStatus').textContent = message;
-  $('summaryStatus').classList.toggle('summary-error', !!current?.error);
-  $('detailedStatus').hidden = !detailed?.error;
-  if ($('detailedStatus').textContent !== (detailed?.error ?? '')) $('detailedStatus').textContent = detailed?.error ?? '';
-  drawSummaryResult('summary', current?.result);
-  drawSummaryResult('detailed', detailed?.result);
+  $('summaryStatus').classList.toggle('summary-error', !!(job?.error || report?.message));
+  drawSummaryResult('summary', job?.result?.summary);
+  drawSummaryResult('detailed', job?.result?.detailed);
+  const failures = job?.result?.failures;
+  $('summaryReadIssues').hidden = !failures?.length;
+  if (drawnSummaries.get('failures') !== failures) {
+    drawnSummaries.set('failures', failures);
+    $('summaryFailures').replaceChildren(...(failures ?? []).slice(0, 100).map(row => {
+      const li = document.createElement('li');
+      const why = row.outcome === 'empty' ? '无可用材料' : `${row.failedPages} 页回读失败`;
+      li.textContent = `主题 #${row.topicId} · ${why}`;
+      return li;
+    }));
+    $('summaryReadIssues').querySelector('summary').textContent = failures?.length > 100
+      ? `查看摘要读取问题（显示前 100 项，共 ${failures.length} 项）` : '查看摘要读取问题';
+  }
+}
+
+async function refreshReport(job) {
+  if (job.pending || job.result) return;
+  const version = job.actionVersion;
+  const report = await api(reportPath(job));
+  if (job.pending || job.actionVersion !== version || summaryJob !== job || job.id !== jobId) return;
+  job.report = report;
+  if (report?.status === 'completed' && !job.result) job.result = await api(`${reportPath(job)}&result=1`);
+  if (summaryJob === job) drawSummary();
 }
 
 function summaryCoverage({ coverage, insufficientEvidence }) {
@@ -113,6 +139,9 @@ function summaryCoverage({ coverage, insufficientEvidence }) {
     `基于 ${coverage.usedTopics} / ${coverage.totalMatchedTopics} 个命中主题的 ${coverage.usedFloors} 个已读取楼层`,
     scanNote || (coverage.partial && '本轮扫描有遗漏'),
     coverage.readFailures > 0 && `${coverage.readFailures} 页楼层回读失败`,
+    coverage.failed > 0 && `${coverage.failed} 个主题回读失败`,
+    coverage.empty > 0 && `${coverage.empty} 个主题无可用材料`,
+    coverage.droppedItems > 0 && `已略过 ${coverage.droppedItems} 条不符合摘要格式、引用或数量限制的要点`,
     insufficientEvidence && '现有证据不足以完整回答查询',
   ];
   return notes.filter(Boolean).join(' · ');
@@ -126,7 +155,7 @@ function drawSummaryResult(prefix, result) {
   const list = $(`${prefix}Items`);
   list.replaceChildren();
   if (!result) return;
-  if (prefix === 'detailed') panel.open = true;
+  if (prefix === 'detailed') panel.open = false;
   $(`${prefix}Coverage`).textContent = summaryCoverage(result);
   const usageLine = $(`${prefix}Usage`);
   usageLine.hidden = !result.usage;
@@ -170,14 +199,17 @@ async function drawJob() {
   const result = await api(`jobs/${id}/results?limit=${shown}`);
   if (jobId !== id || sequence !== drawSequence) return;
   const job = result.job, counts = job.counts;
-  summaryJob = { id, run: job.run, status: job.status, total: result.total, query: job.options.keyword };
+  const reportKey = `${id}:${job.run}`;
+  summaryJob = summaryReports.get(reportKey) ?? { id, run: job.run };
+  summaryReports.set(reportKey, summaryJob);
+  Object.assign(summaryJob, { status: job.status, total: result.total, query: job.options.keyword });
   drawSummary();
   $('jobState').textContent = labels[job.status] || job.status;
   $('jobState').classList.toggle('waiting', job.status === 'waiting_connection' || job.status === 'waiting_login');
   $('jobQuery').textContent = `「${job.options.keyword}」`;
   $('jobScope').textContent = `范围：${job.boards.map(b => `${b.name} (${b.id})`).join('、')} · 并发 ${job.options.concurrency}`;
   $('matched').textContent = counts.matched;
-  $('processed').textContent = counts.matched + counts.no_match + counts.out_of_scope;
+  $('processed').textContent = counts.matched + (counts.candidate ?? 0) + counts.no_match + counts.out_of_scope;
   $('pending').textContent = counts.pending + counts.working;
   $('failed').textContent = counts.error + job.issues.length;
   const cursor = job.directoryCursor;
@@ -194,44 +226,80 @@ async function drawJob() {
   const issues = [...job.issues.map(i => `${i.resource}：${i.message}`), ...job.failures.map(f => `主题 ${f.topicId}：${f.error}`)];
   $('failurePanel').hidden = !issues.length;
   $('failures').replaceChildren(...issues.map(text => { const li = document.createElement('li'); li.textContent = text; return li; }));
-  $('results').replaceChildren();
-  for (const hit of result.results) {
-    /* 全部论坛数据使用 textContent 输出，链接只接受服务端生成的 HTTPS 地址。 */
-    const article = document.createElement('article'); article.className = 'result';
-    const meta = document.createElement('div'); meta.className = 'result-meta';
-    meta.textContent = `${hit.boardName} / ${hit.kind === 'title' ? '标题命中' : `第 ${hit.floor} 楼命中`} / #${hit.topicId}`;
-    const heading = document.createElement('h3'), link = document.createElement('a');
-    const url = new URL(hit.url);
-    if (url.protocol === 'https:') link.href = url.href;
-    link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = hit.title; heading.append(link);
-    article.append(meta, heading);
-    if (hit.evidence) {
-      const hint = document.createElement('p'); hint.className = 'muted';
-      hint.textContent = '已确认的命中证据（满足条件后停止读取）'; article.append(hint);
-      for (const evidence of hit.evidence) {
-        const item = document.createElement('div'); item.className = 'evidence';
-        const source = document.createElement('a'), snippet = document.createElement('p');
-        const url = new URL(evidence.url);
-        if (url.protocol === 'https:') source.href = url.href;
-        source.target = '_blank'; source.rel = 'noopener noreferrer';
-        source.textContent = `组 ${evidence.groupIndex + 1} · ${evidence.keyword}${evidence.matchedKeyword !== evidence.keyword ? `（命中 ${evidence.matchedKeyword}）` : ''} · ${evidence.kind === 'title' ? '标题' : `第 ${evidence.floor} 楼`}`;
-        snippet.textContent = evidence.snippet; item.append(source, snippet); article.append(item);
-      }
-    } else {
-      const snippet = document.createElement('p'); snippet.textContent = hit.snippet; article.append(snippet);
-    }
-    $('results').append(article);
+  const aliases = job.options.communityAliases ?? [];
+  $('aliasScope').hidden = !job.options.includeCommunityAliases;
+  const aliasLabels = new Map();
+  for (const alias of aliases) {
+    if (!aliasLabels.has(alias.company)) aliasLabels.set(alias.company, new Set());
+    aliasLabels.get(alias.company).add(alias.alias);
   }
-  $('noResults').textContent = result.total ? `显示 ${result.results.length} / ${result.total} 条结果` :
-    active ? '暂未发现匹配，任务仍在运行。' : '当前没有已确认的命中；请结合覆盖说明和读取问题判断。';
-  $('more').hidden = result.results.length >= result.total || shown >= 1000;
-  if (result.total > 1000) $('noResults').textContent += '。完整结果请导出 JSON。';
+  $('aliasScope').textContent = aliasLabels.size
+    ? '本次自动搜索的社区别称 · ' + [...aliasLabels].map(([company, words]) => company + '：' + [...words].join('、')).join(' · ')
+    : '本次没有可用的公司社区别称。扫描中发现的新别称会用于下一次搜索。';
+  const candidates = result.candidates ?? [];
+  const candidateTotal = result.candidateTotal ?? 0;
+  const panel = $('candidatePanel');
+  if (panel.dataset.job !== reportKey) { panel.open = false; panel.dataset.job = reportKey; }
+  panel.hidden = !candidateTotal;
+  $('candidateHeading').textContent = '社区别称候选 · ' + candidateTotal + ' 条';
+  $('candidateCoverage').textContent = '显示 ' + candidates.length + ' / ' + candidateTotal + ' 条候选';
+  $('results').replaceChildren(...result.results.map(renderSearchHit));
+  $('candidates').replaceChildren(...candidates.map(renderSearchHit));
+  $('noResults').textContent = result.total ? '显示 ' + result.results.length + ' / ' + result.total + ' 条已确认结果' :
+    active ? '暂未发现已确认的匹配，任务仍在运行。' : '当前没有已确认的命中；请结合覆盖说明和读取问题判断。';
+  $('more').hidden = (result.results.length >= result.total && candidates.length >= candidateTotal) || shown >= 1000;
+  if (Math.max(result.total, candidateTotal) > 1000) $('noResults').textContent += '。完整结果请导出 JSON。';
+  await refreshReport(summaryJob);
+}
+
+function renderSearchHit(hit) {
+  /* 全部论坛数据使用 textContent 输出，链接只接受服务端生成的 HTTPS 地址。 */
+  const article = document.createElement('article'); article.className = 'result';
+  const meta = document.createElement('div'); meta.className = 'result-meta';
+  meta.textContent = `${hit.boardName} / ${hit.kind === 'title' ? '标题命中' : `第 ${hit.floor} 楼命中`} / #${hit.topicId}`;
+  const heading = document.createElement('h3'), link = document.createElement('a');
+  const url = new URL(hit.url);
+  if (url.protocol === 'https:') link.href = url.href;
+  link.target = '_blank'; link.rel = 'noopener noreferrer'; link.textContent = hit.title; heading.append(link);
+  article.append(meta, heading);
+  if (hit.evidence) {
+    const hint = document.createElement('p'); hint.className = 'muted';
+    hint.textContent = hit.candidate ? '社区别称候选，可能指其他含义' : '已确认的命中证据（满足条件后停止读取）';
+    article.append(hint);
+    for (const evidence of hit.evidence) {
+      const item = document.createElement('div'); item.className = 'evidence';
+      const source = document.createElement('a'), snippet = document.createElement('p');
+      const url = new URL(evidence.url);
+      if (url.protocol === 'https:') source.href = url.href;
+      source.target = '_blank'; source.rel = 'noopener noreferrer';
+      source.textContent = `组 ${evidence.groupIndex + 1} · ${evidence.keyword}${evidence.matchedKeyword !== evidence.keyword ? `（命中 ${evidence.matchedKeyword}）` : ''} · ${evidence.kind === 'title' ? '标题' : `第 ${evidence.floor} 楼`}`;
+      snippet.textContent = evidence.snippet; item.append(source, snippet);
+      if (evidence.communityAlias) {
+        const reason = document.createElement('p'); reason.className = 'muted';
+        reason.textContent = evidence.context ? '附近招聘线索 · ' + evidence.context : '仅匹配社区别称';
+        item.append(reason);
+        const provenance = document.createElement('p'); provenance.className = 'muted';
+        const aliasUrl = evidence.communityAlias.url ? new URL(evidence.communityAlias.url) : undefined;
+        if (aliasUrl?.protocol === 'https:') {
+          const aliasSource = document.createElement('a');
+          aliasSource.href = aliasUrl.href; aliasSource.target = '_blank'; aliasSource.rel = 'noopener noreferrer';
+          aliasSource.textContent = '别称依据 · ' + evidence.communityAlias.source; provenance.append(aliasSource);
+        } else provenance.textContent = '别称依据 · ' + evidence.communityAlias.source;
+        item.append(provenance);
+      }
+      article.append(item);
+    }
+  } else {
+    const snippet = document.createElement('p'); snippet.textContent = hit.snippet; article.append(snippet);
+  }
+  return article;
 }
 
 /* 刷新连接状态和任务列表，并在首次连上 Chrome 时自动加载版面。 */
 async function refresh() {
   const doctor = await api('doctor');
   summaryEnabled = doctor.summaryEnabled;
+  summaryBatchSize = doctor.summaryBatchSize ?? summaryBatchSize;
   summaryConnected = doctor.connected;
   $('connection').textContent = doctor.connected ? 'Chrome 已连接' : '等待扩展自动连接';
   $('connection').classList.toggle('connected', doctor.connected);
@@ -258,7 +326,8 @@ $('searchForm').addEventListener('submit', guarded(async event => {
   $('start').disabled = true;
   try {
     const job = await api('jobs', { ...queryEditor.payload(), boardIds: [...selected],
-      concurrency: Number($('concurrency').value), requestsPerSecond: Number($('rate').value), caseSensitive: $('caseSensitive').checked });
+      concurrency: Number($('concurrency').value), requestsPerSecond: Number($('rate').value), caseSensitive: $('caseSensitive').checked,
+      includeCommunityAliases: $('communityAliases').checked });
     jobId = job.id; shown = 100;
     await refresh();
   } catch (error) {
@@ -285,24 +354,29 @@ for (const action of ['pause', 'cancel', 'resume']) $(action).addEventListener('
 /* 每次多显示 100 条，页面最多渲染 1000 条，更多结果通过导出获取。 */
 $('more').addEventListener('click', guarded(async () => { shown = Math.min(1000, shown + 100); await drawJob(); }));
 
-async function startSummary(mode, button) {
+async function changeReport(pause = false) {
   const job = summaryJob;
-  if (!job || job.id !== jobId || button.disabled) return;
-  const state = { run: job.run, pending: true, result: summaryState(job, mode)?.result };
-  summaries.set(`${job.id}:${mode}`, state);
+  if (!job || job.id !== jobId || (pause ? $('pauseSummary').disabled : $('summarize').disabled)) return;
+  const retry = !pause && job.report?.needsRetry;
+  if (retry && !window.confirm('上次模型请求可能已计费。确认重新发送这一批？')) return;
+  if (!pause && !job.report && job.total > summaryBatchSize &&
+      !window.confirm(`将处理本轮全部 ${job.total} 个命中主题，分批调用 DeepSeek 并按用量计费。开始生成？`)) return;
+  job.actionVersion = (job.actionVersion ?? 0) + 1;
+  job.pending = true;
+  job.error = undefined;
   drawSummary();
   try {
-    state.result = await api(`jobs/${job.id}/summarize`, { run: job.run, mode });
+    job.report = await api(reportPath(job), { run: job.run, action: pause ? 'pause' : retry ? 'retry' : 'start' });
   } catch (error) {
-    state.error = error.message;
+    job.error = error.message;
   } finally {
-    state.pending = false;
+    job.pending = false;
     drawSummary();
   }
 }
 
-$('summarize').addEventListener('click', event => startSummary('short', event.currentTarget));
-$('summarizeDetailed').addEventListener('click', event => startSummary('detailed', event.currentTarget));
+$('summarize').addEventListener('click', () => changeReport());
+$('pauseSummary').addEventListener('click', () => changeReport(true));
 
 function downloadFile(filename, text, type) {
   const url = URL.createObjectURL(new Blob([text], { type }));
@@ -314,7 +388,7 @@ function downloadFile(filename, text, type) {
 $('exportDetailed').addEventListener('click', () => {
   const job = summaryJob;
   if (!job || job.id !== jobId) return;
-  const result = summaryState(job, 'detailed')?.result;
+  const result = job.result?.detailed;
   if (!result) return;
   const markdownText = text => text.replace(/\s+/g, ' ').replace(/[\\`*_\[\]<>#!|~]/g, '\\$&');
   const byId = new Map(result.sources.map(source => [source.id, source]));
