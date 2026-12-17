@@ -35,6 +35,7 @@ export class Bridge implements Transport {
   private lastMessageAt?: string;
   private lastClose?: { at: string; code: number; reason: string };
   private extensionVersion?: string;
+  private topicSearch = false;
   private heartbeat: NodeJS.Timeout;
 
   /* 接管 /bridge 升级请求，限制本机 Host、扩展 Origin、负载大小和心跳周期。 */
@@ -84,6 +85,7 @@ export class Bridge implements Transport {
           clearTimeout(helloTimeout);
           this.socket = ws;
           this.identity = { accountId: m.session.accountId, forumBase: m.session.forumBase };
+          this.topicSearch = m.topicSearch === true;
           this.extensionVersion = typeof m.extensionVersion === 'string' && /^\d+\.\d+\.\d+$/.test(m.extensionVersion)
             ? m.extensionVersion : undefined;
           this.connectedAt = new Date().toISOString();
@@ -182,6 +184,8 @@ export class Bridge implements Transport {
   read(resource: Resource, signal?: AbortSignal): Promise<Reply> {
     if (signal?.aborted) return Promise.reject(signal.reason);
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return Promise.reject(new ScanError('DISCONNECTED', '请先连接 Chrome 扩展', true));
+    if (resource.kind === 'topicSearch' && !this.topicSearch)
+      return Promise.resolve({ status: 400, error: '请在 Chrome 扩展管理页重新加载连接器以启用站内主题检索' });
     const ws = this.socket;
     const id = randomUUID();
     return new Promise((resolve, reject) => {

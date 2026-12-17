@@ -4,6 +4,12 @@
 /* 条件组沿用页面配色；长表达式和别名在窄屏上换行，避免撑宽结果区域。 */
 textarea{font:inherit;width:100%;resize:vertical;border:1px solid #dce4db;border-radius:7px;padding:10px;background:#fffefc;color:#234132}
 textarea:focus{outline:2px solid #6d9f7c;outline-offset:2px}
+#employmentPanel { border: 0; padding: 0; margin: 16px 0 0; min-width: 0; }
+.employment-result h3 { margin: 0; font-size: 16px; }
+.employment-result #answerAction, .employment-result details { margin-top: 10px; }
+.employment-result #answers section { margin-top: 12px; border-top: 1px solid #dce6d6; padding-top: 5px; }
+.employment-result details summary { cursor: pointer; font-size: 13px; }
+.employment-result .evidence-gap { font-size: 13px; color: #806b2f; }
 #keywordPanel{margin-top:12px}#queryPanel{border:0;padding:0;margin:14px 0 0;min-width:0}#suggestQuery{margin-top:8px}
 .query-group{border:1px solid #dce4db;border-radius:8px;padding:12px;margin:14px 0;background:#f9faf6}
 .query-group-title{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:13px}

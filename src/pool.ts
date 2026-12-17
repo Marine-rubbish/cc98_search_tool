@@ -62,7 +62,7 @@ export class RequestPool {
           this.cooldown = Date.now() + Math.max(1000, Math.min(reply.retryAfterMs ?? 2000 * 2 ** attempt, 300000));
         } else if (reply.status < 500 && reply.status !== 408 && reply.status !== 0) {
           /* 权限不足、资源不存在等错误直接返回，重复请求通常无法解决。 */
-          throw new ScanError(`HTTP_${reply.status}`, reply.status === 403 ? '当前账号无权读取该资源' : `读取失败（HTTP ${reply.status}）`);
+          throw new ScanError(`HTTP_${reply.status}`, reply.error ?? (reply.status === 403 ? '当前账号无权读取该资源' : `读取失败（HTTP ${reply.status}）`));
         }
         if (attempt === 3) throw new ScanError(`HTTP_${reply.status}`, reply.error ?? `重试后仍读取失败（HTTP ${reply.status}）`);
         await wait(500 * 2 ** attempt, this.signal);

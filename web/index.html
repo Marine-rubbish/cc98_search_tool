@@ -15,7 +15,13 @@
     <aside class="panel">
       <form id="searchForm">
         <label for="queryMode" class="label">想找什么？</label>
-        <select id="queryMode" aria-label="搜索方式"><option value="keyword">单关键词</option><option value="query">分面组合 · 多关键词</option></select>
+        <select id="queryMode" aria-label="搜索方式"><option value="keyword">单关键词</option><option value="employment">AI 问就业</option><option value="query">分面组合 · 多关键词</option></select>
+        <fieldset id="employmentPanel" hidden disabled>
+          <label for="question" class="label">你的就业问题</label>
+          <textarea id="question" rows="3" maxlength="500" required placeholder="例如：福建省事业编定级 11 级是否正常？"></textarea>
+          <p class="muted">DeepSeek 会根据问题生成检索词，并用所选版面的楼层片段回答。模型调用按用量计费。</p>
+          <p id="employmentKeyHint" class="query-warning" hidden>请在数据目录的 deepseek-key 文件中填入 DeepSeek API Key，然后重启本地服务。</p>
+        </fieldset>
         <div id="keywordPanel"><label for="keyword" class="muted">关键词（按完整文字匹配）</label><input id="keyword" class="keyword" placeholder="例如：面试" maxlength="200" required></div>
         <fieldset id="queryPanel" hidden disabled>
           <label for="queryText" class="muted">词列表</label>
@@ -39,18 +45,26 @@
         <label class="check"><input id="caseSensitive" type="checkbox">区分英文大小写</label>
         <label class="check"><input id="communityAliases" type="checkbox">自动搜索公司社区别称</label>
         <button id="start" class="primary" type="submit" disabled>开始搜索 <span>↗</span></button>
-        <p class="muted small">扫描所选版面的全部历史主题。满足完整条件后停止继续读取该帖。</p>
+        <p id="searchHint" class="muted small">扫描所选版面的全部历史主题。满足完整条件后停止继续读取该帖。</p>
       </form>
     </aside>
     <section class="results-panel">
       <div class="results-heading"><h2>搜索结果</h2><select id="jobSelect" aria-label="任务历史"><option value="">暂无任务</option></select></div>
-      <div id="empty" class="empty"><div class="empty-mark">↗</div><h3>从一个关键词开始</h3><p>即使只在靠后的回复中出现，也会返回所属主题。</p></div>
+      <div id="empty" class="empty"><div class="empty-mark">↗</div><h3 id="emptyHeading">从一个关键词开始</h3><p id="emptyHint">即使只在靠后的回复中出现，也会返回所属主题。</p></div>
       <div id="jobPanel" hidden>
-        <div class="job-header"><span id="jobState" class="badge"></span><div class="actions"><button id="pause" class="secondary">暂停</button><button id="cancel" class="secondary">取消</button><button id="resume" class="secondary">继续扫描</button><button id="export" class="secondary">导出 JSON</button></div></div>
+        <div class="job-header"><span id="jobState" class="badge"></span><div class="actions"><button id="pause" class="secondary">暂停搜索</button><button id="cancel" class="secondary">取消</button><button id="resume" class="secondary">继续搜索</button><button id="export" class="secondary">导出 JSON</button></div></div>
         <p id="jobQuery"></p><p id="jobScope" class="muted"></p>
         <div class="metrics"><div><strong id="matched">0</strong><span>命中主题</span></div><div><strong id="processed">0</strong><span>已处理</span></div><div><strong id="pending">0</strong><span>待处理 / 读取中</span></div><div><strong id="failed">0</strong><span>读取问题</span></div></div>
         <p id="progress" class="muted"></p><p id="coverage" class="coverage"></p>
         <details id="failurePanel" hidden><summary>查看读取问题</summary><ul id="failures"></ul></details>
+        <section id="employmentResult" class="summary-panel employment-result" aria-label="就业问答" hidden>
+          <h3>就业问答</h3>
+          <p id="planTerms" class="muted"></p>
+          <p id="nativeNote" class="muted" hidden></p>
+          <p id="answerHint" class="muted" role="status"></p>
+          <button type="button" id="answerAction" class="secondary" hidden>基于已有结果回答</button>
+          <div id="answers"></div>
+        </section>
         <section id="summaryPanel" class="summary-panel" aria-label="AI 总结" hidden>
           <button type="button" id="summarize" class="secondary" aria-describedby="summaryHint" disabled>生成全量摘要</button>
           <button type="button" id="pauseSummary" class="secondary" hidden>暂停摘要</button>

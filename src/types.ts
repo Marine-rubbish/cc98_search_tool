@@ -1,10 +1,12 @@
 import { formatQuery, parseQuery } from './query.js';
+import type { EmploymentFloor, EmploymentProgress, EmploymentResearch } from './employment.js';
 
 /* 本地服务与扩展之间只传递这些论坛资源描述，由扩展转换为固定的只读路径。 */
 export type Resource =
   | { kind: 'boards' | 'identity' }
   | { kind: 'board' | 'pinned' | 'topic'; id: number }
-  | { kind: 'topics' | 'posts'; id: number; from: number; size: number };
+  | { kind: 'topics' | 'posts'; id: number; from: number; size: number }
+  | { kind: 'topicSearch'; id: number; keyword: string; from: number; size: number };
 
 /* 会话只记录账号和站点，用于阻止跨账号恢复；论坛访问令牌留在浏览器中。 */
 export interface Session {
@@ -44,6 +46,7 @@ export interface DirectoryPage { boardId: number; from: number; size: number }
 export interface Topic {
   id: number; title: string; boardId?: number; replyCount: number; lastPostTime?: string;
   directoryPage?: DirectoryPage;
+  employmentPage?: EmploymentProgress;
 }
 /* 楼层号从 1 开始；contentType 为 0 时按 UBB 解析，为 1 时按 Markdown 解析。 */
 export interface Post { id: number; floor: number; content: string; isDeleted: boolean; contentType?: number }
@@ -72,6 +75,7 @@ export interface CommunityAlias {
   url?: string;
 }
 export interface SearchOptions {
+  mode?: 'employment';
   keyword: string; query?: SearchQuery; boardIds: number[]; concurrency: number; requestsPerSecond: number; caseSensitive: boolean;
   includeCommunityAliases?: true;
   communityAliases?: CommunityAlias[];
@@ -97,6 +101,8 @@ export interface Match {
   evidence?: MatchEvidence[];
   candidate?: true;
   candidatePriority?: number;
+  relevance?: number;
+  floors?: EmploymentFloor[];
 }
 /* 目录、置顶等资源的读取问题；单个主题的失败另存于 topics 表。 */
 export interface Issue { resource: string; code: string; message: string }
@@ -117,6 +123,7 @@ export interface Job {
   requests: number;
   directoryPasses: number;
   directoryCursor?: DirectoryCursor;
+  research?: EmploymentResearch;
   issues: Issue[];
   /* 动态论坛无法保证扫描期间目录或正文不变，因此不宣称完整快照。 */
   coverage: {
@@ -146,14 +153,19 @@ export function errorInfo(error: unknown): { code: string; message: string; paus
 export function parseOptions(input: unknown): SearchOptions {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new ScanError('INPUT', '请输入搜索参数');
   const v = input as Record<string, unknown>;
+  if (v.mode !== undefined && v.mode !== 'employment') throw new ScanError('INPUT', '未知的搜索方式');
+  const employment = v.mode === 'employment';
+  if (employment && (v.keyword !== undefined || v.query !== undefined)) throw new ScanError('INPUT', '问答搜索只需提供问题');
   if (v.query !== undefined && v.keyword !== undefined) throw new ScanError('INPUT', 'keyword 与 query 只能提供一个');
   const query = v.query === undefined ? undefined : parseQuery(v.query, v.caseSensitive === true);
-  const keyword = query ? formatQuery(query) : typeof v.keyword === 'string' ? v.keyword.trim() : '';
+  const inputText = employment ? v.question : v.keyword;
+  const keyword = query ? formatQuery(query) : typeof inputText === 'string' ? inputText.trim() : '';
   const boardIds = v.boardIds;
   const concurrency = v.concurrency ?? 20;
   const requestsPerSecond = v.requestsPerSecond ?? 10;
   /* 参数进入扫描器前统一限制范围，避免页面和 CLI 使用不同的边界。 */
-  if (!query && (!keyword || keyword.length > 200)) throw new ScanError('INPUT', '关键词长度应为 1–200');
+  if (employment && (!keyword || keyword.length > 500)) throw new ScanError('INPUT', '请输入 1–500 字的就业问题');
+  if (!employment && !query && (!keyword || keyword.length > 200)) throw new ScanError('INPUT', '关键词长度应为 1–200');
   if (!Array.isArray(boardIds) || !boardIds.length || boardIds.length > 1000 ||
       boardIds.some(id => !Number.isSafeInteger(id) || id <= 0)) throw new ScanError('INPUT', '请选择有效版面');
   if (typeof concurrency !== 'number' || !Number.isInteger(concurrency) || concurrency < 1 || concurrency > 20)
@@ -163,6 +175,6 @@ export function parseOptions(input: unknown): SearchOptions {
   if (v.caseSensitive !== undefined && typeof v.caseSensitive !== 'boolean') throw new ScanError('INPUT', '大小写选项必须是布尔值');
   if (v.includeCommunityAliases !== undefined && typeof v.includeCommunityAliases !== 'boolean')
     throw new ScanError('INPUT', '社区别称选项必须是布尔值');
-  return { keyword, ...(query ? { query } : {}), boardIds: [...new Set(boardIds)], concurrency, requestsPerSecond,
-    caseSensitive: v.caseSensitive === true, ...(v.includeCommunityAliases === true ? { includeCommunityAliases: true } : {}) };
+  return { keyword, ...(employment && { mode: 'employment' }), ...(query ? { query } : {}), boardIds: [...new Set(boardIds)], concurrency, requestsPerSecond,
+    caseSensitive: !employment && v.caseSensitive === true, ...(!employment && v.includeCommunityAliases === true ? { includeCommunityAliases: true } : {}) };
 }

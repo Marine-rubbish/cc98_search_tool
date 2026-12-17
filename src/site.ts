@@ -93,6 +93,15 @@ export class Site {
     return array(await this.read({ kind: 'topics', id, from, size })).map(parseTopic);
   }
 
+  async searchTopics(id: number, keyword: string, from: number) {
+    const rows = array(await this.read({ kind: 'topicSearch', id, keyword, from, size: 20 }));
+    if (rows.length > 20) throw new ScanError('PAGINATION', '主题搜索返回了超出页大小的结果');
+    return rows.map(value => {
+      const topic = object(value);
+      return parseTopic({ ...topic, replyCount: topic.replyCount ?? 0 });
+    });
+  }
+
   /* 单独读取置顶主题，随后由存储层与普通目录去重。 */
   async pinned(id: number) { return array(await this.read({ kind: 'pinned', id })).map(parseTopic); }
 

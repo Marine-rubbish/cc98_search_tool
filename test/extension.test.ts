@@ -21,6 +21,11 @@ test('扩展只接受固定读取资源，正确识别 WebVPN 地址', () => {
   assert.equal(validApiBase('https://evil.example', 'https://www.cc98.org/'), false);
   assert.equal(resourcePath({ kind: 'posts', id: 123, from: 90, size: 10 }), '/Topic/123/post?from=90&size=10');
   assert.equal(resourcePath({ kind: 'identity' }), '/me');
+  const search = { kind: 'topicSearch', id: 235, keyword: '福建 &11级', from: 20, size: 20 };
+  assert.equal(resourcePath(search), `/topic/search/board/235?keyword=${encodeURIComponent(search.keyword)}&size=20&from=20`);
+  assert.throws(() => resourcePath({ ...search, id: 0 }));
+  assert.throws(() => resourcePath({ ...search, keyword: ' ' }));
+  assert.throws(() => resourcePath({ ...search, size: 21 }));
   assert.throws(() => resourcePath({ kind: 'fetch', id: 1, url: 'https://evil.example' }));
   assert.throws(() => resourcePath({ kind: 'posts', id: 1, from: -1, size: 10 }));
   assert.throws(() => resourcePath({ kind: 'posts', id: 1, from: 0, size: 100 }));

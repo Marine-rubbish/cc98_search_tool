@@ -195,6 +195,7 @@ test('诊断写入器生成受限权限文件和 AI 修复入口', async () => {
 });
 
 test('真实任务编排通过本地 API 创建、采样并在到时后暂停任务', async () => {
+  const { version } = JSON.parse(await readFile(new URL('../extension/manifest.json', import.meta.url), 'utf8'));
   await mkdir('test-artifacts', { recursive: true });
   const dir = await mkdtemp(resolve('test-artifacts', 'soak-api-'));
   const token = 'a'.repeat(64);
@@ -206,7 +207,7 @@ test('真实任务编排通过本地 API 创建、采样并在到时后暂停任
     if (path === '/api/doctor') result = {
       connected: true,
       busy: false,
-      connection: { connected: true, extensionVersion: '0.2.3' },
+      connection: { connected: true, extensionVersion: version },
     };
     else if (path === '/api/jobs' && request.method === 'POST')
       result = { id: 'job-real-api' };
@@ -247,7 +248,7 @@ test('真实任务编排通过本地 API 创建、采样并在到时后暂停任
     assert.equal(started?.jobId, 'job-real-api');
     assert.equal(started?.attached, false);
     const run = JSON.parse(await readFile(resolve(result.runDir!, 'run.json'), 'utf8'));
-    assert.equal(run.environment.extensionVersion, '0.2.3');
+    assert.equal(run.environment.extensionVersion, version);
     assert.equal(JSON.stringify(run).includes(token), false);
   } finally {
     await new Promise<void>(done => server.close(() => done()));

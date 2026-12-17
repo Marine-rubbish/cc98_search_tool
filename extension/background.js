@@ -330,6 +330,7 @@ function openSocket() {
       token: current.token,
       session: current.session,
       extensionVersion: chrome.runtime.getManifest().version,
+      topicSearch: true,
     }));
     ws.onerror = () => { clearTimeout(timer); ws.close(); reject(unavailable()); };
     ws.onclose = () => {

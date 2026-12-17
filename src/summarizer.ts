@@ -1,4 +1,5 @@
 import { visibleText } from './matcher.js';
+import { parseEmploymentPlan, planInstruction } from './employment.js';
 import { RequestPool } from './pool.js';
 import { queryKey } from './query.js';
 import { Site, topicUrl } from './site.js';
@@ -18,7 +19,7 @@ const systemPrompt = '你负责根据本次 CC98 搜索材料写中文摘要，�
   + '只有完全没有可支撑的相关事实时才返回空 items，并同时将 insufficientEvidence 设为 true。';
 
 export interface SummaryOptions { apiKey?: string; fetch?: typeof fetch; timeoutMs?: number }
-export type SummaryMode = 'short' | 'detailed' | 'merge';
+export type SummaryMode = 'short' | 'detailed' | 'merge' | 'answer';
 export interface SummarySource { id: number; title: string; floor: number; url: string }
 export interface SummaryItem { heading?: string; text: string; sourceIds: number[] }
 export interface SummaryUsage { cacheHit: number; cacheMiss: number; output: number }
@@ -31,6 +32,14 @@ export interface SummaryFindings {
 }
 
 const summaryFormats = {
+  answer: {
+    maxTokens: 2048, maxItems: 5, maxChars: 350,
+    instruction: '直接回答材料中 question 的就业问题，开头给出判断和适用条件。只使用 evidence 中有编号的楼层片段。'
+      + '标题仅供定位语境。提问不能证明提问中的说法。区分发帖人经历、他人转述与正式政策；论坛经验不能证明普遍规则。'
+      + '区分地区、岗位、时间及不同定级口径（例如专业技术岗位等级与薪级）。缺少关键条件时明确写出缺口并将 insufficientEvidence 设为 true。'
+      + '对相互冲突的案例分别引用。所有结论仅用 sourceIds 引用，不自行生成网址。',
+    example: '{"items":[{"text":"能从楼层中确认的情况","sourceIds":[1]}],"insufficientEvidence":true}',
+  },
   short: {
     maxTokens: 1024, maxItems: 5, maxChars: 120,
     instruction: '综合全部提供的发现，给出最核心的3到5条中文要点，材料较少时可以更少。保留影响判断的重要分歧和例外。',
@@ -100,7 +109,7 @@ function outputError(reason: string) {
   return new ScanError('SUMMARY_OUTPUT', `${reason}，请重试`);
 }
 
-function parseSummaryJson(content: string): unknown {
+function parseModelJson(content: string): unknown {
   const text = content.trim();
   try { return JSON.parse(text); } catch { /* 尝试去除格式包装，不重写模型内容。 */ }
   const fenced = text.match(/^\x60{3}(?:json)?\s*\n([\s\S]*?)\n\x60{3}$/i);
@@ -109,12 +118,13 @@ function parseSummaryJson(content: string): unknown {
   /* 匹配完整字符串字面量，逗号清理不会改动正文中的标点。 */
   const cleaned = candidate.replace(/"(?:\\[\s\S]|[^"\\])*"|,(?=\s*[}\]])/g, part => part === ',' ? '' : part);
   try { return JSON.parse(cleaned); }
-  catch { throw outputError('模型返回的摘要无法解析为 JSON'); }
+  catch { return undefined; }
 }
 
 function parseOutput(content: unknown, sourceCount: number, mode: SummaryMode) {
   if (typeof content !== 'string' || !content.trim()) throw outputError('模型没有返回摘要正文');
-  const parsed = parseSummaryJson(content) as { items?: unknown; insufficientEvidence?: unknown } | null;
+  const parsed = parseModelJson(content) as { items?: unknown; insufficientEvidence?: unknown } | null | undefined;
+  if (parsed === undefined) throw outputError('模型返回的摘要无法解析为 JSON');
   const candidates: unknown = Array.isArray(parsed) ? parsed : parsed?.items;
   if (!Array.isArray(candidates)) throw outputError('模型返回的 JSON 缺少 items 数组');
   const format = summaryFormats[mode];
@@ -146,24 +156,22 @@ function parseOutput(content: unknown, sourceCount: number, mode: SummaryMode) {
   return { items, insufficientEvidence, ...(droppedItems > 0 && { droppedItems }) };
 }
 
-async function requestSummary(
-  apiKey: string, request: typeof fetch, prompt: string, sourceCount: number, signal: AbortSignal, timeoutMs: number, mode: SummaryMode,
+async function requestModel(
+  apiKey: string, request: typeof fetch, system: string, prompt: string, maxTokens: number, signal: AbortSignal, timeoutMs: number,
 ) {
   const timeout = AbortSignal.timeout(timeoutMs);
-  const format = summaryFormats[mode];
   try {
     const response = await request('https://api.deepseek.com/chat/completions', {
       method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, timeout]),
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model, stream: false, max_tokens: format.maxTokens,
+        model, stream: false, max_tokens: maxTokens,
         thinking: { type: 'disabled' },
         tools: [], tool_choice: 'none',
         response_format: { type: 'json_object' },
         messages: [
-          { role: 'system', content: systemPrompt },
-          /* 两种摘要共用规则和材料前缀，只有尾部的输出要求随模式变化。 */
-          { role: 'user', content: `${prompt}\n\n输出要求\n${format.instruction}每项正文不超过${format.maxChars}字。\nJSON 格式示例：${format.example}` },
+          { role: 'system', content: system },
+          { role: 'user', content: prompt },
         ],
       }),
     });
@@ -185,17 +193,30 @@ async function requestSummary(
       throw outputError('模型返回了意外的工具调用');
     if (choice?.finish_reason === 'length') throw outputError('模型达到输出长度上限，摘要被截断');
     if (choice?.finish_reason === 'content_filter') throw outputError('模型的内容过滤阻止了摘要生成');
-    const parsed = parseOutput(choice?.message?.content, sourceCount, mode);
+    const content = choice?.message?.content;
+    if (typeof content !== 'string' || !content.trim()) throw outputError('模型没有返回正文');
     const { prompt_cache_hit_tokens: cacheHit, prompt_cache_miss_tokens: cacheMiss, completion_tokens: output } = data?.usage ?? {};
     const usage = [cacheHit, cacheMiss, output].every(value => Number.isSafeInteger(value) && value >= 0)
       ? { cacheHit, cacheMiss, output } : undefined;
-    return { ...parsed, ...(usage && { usage }) };
+    return { content, usage };
   } catch (error) {
     signal.throwIfAborted();
     if (timeout.aborted) throw new ScanError('SUMMARY_TIMEOUT', '模型生成超时，请重试');
     if (error instanceof ScanError) throw error;
+    const code = error instanceof Error ? (error.cause as NodeJS.ErrnoException | undefined)?.code : undefined;
+    if (code === 'EACCES' || code === 'EPERM')
+      throw new ScanError('SUMMARY_UPSTREAM', `系统拒绝了本地服务到 DeepSeek 的网络连接（${code}）。请在可联网的终端重新启动本地服务`);
     throw new ScanError('SUMMARY_UPSTREAM', '暂时无法连接 DeepSeek，请重试');
   }
+}
+
+export function createEmploymentPlanner({ apiKey, fetch: request = fetch, timeoutMs = 40_000 }: SummaryOptions) {
+  return async (question: string, signal: AbortSignal) => {
+    if (!apiKey?.trim()) throw new ScanError('SUMMARY_DISABLED', '请先配置 DeepSeek API Key');
+    const { content } = await requestModel(apiKey.trim(), request, planInstruction, JSON.stringify({ question }), 1024, signal, timeoutMs);
+    signal.throwIfAborted();
+    return parseEmploymentPlan(parseModelJson(content), question);
+  };
 }
 
 export function createSummarizer(
@@ -212,10 +233,13 @@ export function createSummarizer(
     if (!key) throw new ScanError('SUMMARY_DISABLED', '请在数据目录的 deepseek-key 文件中填入 API Key，然后重启本地服务');
     signal.throwIfAborted();
     beforeRequest(prompt);
-    const result = await requestSummary(key, request, prompt, sources.length, signal, timeoutMs, mode);
+    const format = summaryFormats[mode];
+    const user = `${prompt}\n\n输出要求\n${format.instruction}每项正文不超过${format.maxChars}字。\nJSON 格式示例：${format.example}`;
+    const { content, usage } = await requestModel(key, request, systemPrompt, user, format.maxTokens, signal, timeoutMs);
+    const result = parseOutput(content, sources.length, mode);
     signal.throwIfAborted();
     const cited = new Set(result.items.flatMap(item => item.sourceIds));
-    return { ...result, sources: sources.filter(source => cited.has(source.id)) };
+    return { ...result, ...(usage && { usage }), sources: sources.filter(source => cited.has(source.id)) };
   }
   return {
     enabled: Boolean(key), checkSession, summarize,

@@ -68,10 +68,18 @@ export class QueryEditor {
   /* 关闭另一模式的原生表单校验，切回时保留各自草稿。 */
   modeChanged() {
     const combined = this.$('queryMode').value === 'query';
-    this.$('keywordPanel').hidden = combined;
-    this.$('keyword').disabled = combined;
+    const employment = this.$('queryMode').value === 'employment';
+    this.$('keywordPanel').hidden = combined || employment;
+    this.$('keyword').disabled = combined || employment;
     this.$('queryPanel').hidden = !combined;
     this.$('queryPanel').disabled = !combined;
+    this.$('employmentPanel').hidden = !employment;
+    this.$('employmentPanel').disabled = !employment;
+    for (const id of ['caseSensitive', 'communityAliases']) this.$(id).parentElement.hidden = employment;
+    this.$('emptyHeading').textContent = employment ? '输入一个就业问题' : '从一个关键词开始';
+    this.$('emptyHint').textContent = employment ? '这里会显示检索进度、找到的楼层和带出处的回答。' : '即使只在靠后的回复中出现，也会返回所属主题。';
+    this.$('searchHint').textContent = employment ? '优先查找相关主题，再补查回复。可随时暂停并查看已有证据。'
+      : '扫描所选版面的全部历史主题。满足完整条件后停止继续读取该帖。';
     this.preview();
   }
 
@@ -127,6 +135,7 @@ export class QueryEditor {
 
   /* 创建任务时读取当前显式条件，阻止悄悄提交与新词列表不一致的旧分组。 */
   payload() {
+    if (this.$('queryMode').value === 'employment') return { mode: 'employment', question: this.$('question').value };
     if (this.$('queryMode').value !== 'query') return { keyword: this.$('keyword').value };
     if (this.$('queryText').value !== this.source) throw new Error('词列表已修改，请点击「生成分组」后再搜索');
     if (!this.query.groups.length || this.query.groups.some(group => !group.terms.length))

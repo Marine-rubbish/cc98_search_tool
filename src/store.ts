@@ -4,6 +4,7 @@ import type { Board, CommunityAlias, Counts, DirectoryCursor, Job, Match, Search
 import { queryKey } from './query.js';
 import { ScanError } from './types.js';
 import type { SummaryReport, SummaryStep } from './summary-runner.js';
+import type { EmploymentAnswer } from './employment-answers.js';
 
 /*
  * 用 SQLite 保存任务、每轮扫描记录和主题处理状态。
@@ -20,9 +21,10 @@ export class Store {
       PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS runs (job TEXT, run INTEGER, data TEXT NOT NULL, PRIMARY KEY(job, run));
+      CREATE TABLE IF NOT EXISTS board_lists (account TEXT, site TEXT, data TEXT NOT NULL, PRIMARY KEY(account,site));
       CREATE TABLE IF NOT EXISTS topics (
         job TEXT, run INTEGER, id INTEGER, data TEXT NOT NULL, state TEXT NOT NULL,
-        result TEXT, error TEXT, PRIMARY KEY(job, run, id)
+        result TEXT, error TEXT, priority INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(job, run, id)
       );
       CREATE INDEX IF NOT EXISTS topic_state ON topics(job, run, state);
       CREATE TABLE IF NOT EXISTS community_alias_evidence (
@@ -31,10 +33,18 @@ export class Store {
         PRIMARY KEY(account, site, board, company, alias_key, topic)
       );
       CREATE TABLE IF NOT EXISTS summary_reports (job TEXT, run INTEGER, data TEXT NOT NULL, PRIMARY KEY(job, run));
+      CREATE TABLE IF NOT EXISTS employment_answers (job TEXT, run INTEGER, data TEXT NOT NULL, PRIMARY KEY(job, run));
       CREATE TABLE IF NOT EXISTS summary_steps (
         job TEXT, run INTEGER, step TEXT, data TEXT NOT NULL, PRIMARY KEY(job, run, step)
       );
     `);
+    if (!this.db.prepare('PRAGMA table_info(topics)').all().some(column => column.name === 'priority'))
+      this.db.exec('ALTER TABLE topics ADD COLUMN priority INTEGER NOT NULL DEFAULT 0');
+    this.db.exec("CREATE INDEX IF NOT EXISTS topic_priority ON topics(job,run,priority DESC,id) WHERE state='pending'");
+    this.db.exec(`CREATE INDEX IF NOT EXISTS employment_ranking ON topics(job,run,json_extract(result,'$.relevance') DESC,id)
+      WHERE json_extract(result,'$.relevance') IS NOT NULL`);
+    this.db.exec(`UPDATE employment_answers SET data=json_set(data,'$.status','failed','$.message','回答生成中断，可以使用同一份证据重试。')
+      WHERE json_extract(data,'$.status')='generating'`);
     this.db.prepare(`UPDATE summary_reports SET data=json_set(data, '$.status', 'paused', '$.message', '服务已重启，可以继续生成')
       WHERE json_extract(data, '$.status')='running'`).run();
     /* 旧进程的请求已丢失；保留运行意图，等待同账号扩展连接后继续原轮次。 */
@@ -60,6 +70,9 @@ export class Store {
       id: randomUUID(), run: 1, status: 'running', desiredRunning: true, options, session, boards,
       startedAt: new Date().toISOString(), requests: 0, directoryPasses: 0,
       directoryCursor: { pass: 0, boardIndex: 0, from: 0 }, issues: [],
+      ...(options.mode === 'employment' && { research: {
+        native: { index: 0, offsets: [], previous: {}, done: false }, elapsedMs: 0, updatedAt: Date.now(),
+      } }),
       coverage: {
         directoryVerified: false, snapshotConsistent: false,
         note: '目录完整性未验证：已采用重叠分页和两遍目录复查；扫描期间的顶帖、编辑、删除或移帖仍可能影响结果。',
@@ -80,6 +93,15 @@ export class Store {
     const row = this.db.prepare('SELECT data FROM jobs WHERE id=?').get(id);
     if (!row) throw new ScanError('NOT_FOUND', '任务不存在');
     return JSON.parse(String(row.data));
+  }
+
+  cachedBoards(session: Session): Board[] | undefined {
+    const row = this.db.prepare('SELECT data FROM board_lists WHERE account=? AND site=?').get(session.accountId, session.forumBase);
+    return row && JSON.parse(String(row.data));
+  }
+
+  saveBoards(session: Session, boards: Board[]) {
+    this.db.prepare('INSERT OR REPLACE INTO board_lists VALUES(?,?,?)').run(session.accountId, session.forumBase, JSON.stringify(boards));
   }
 
   /* 按 jobs 表的 rowid 倒序读取任务；save 使用替换写入，因此会影响顺序。 */
@@ -120,28 +142,33 @@ export class Store {
       if (found !== selected.length) throw new ScanError('NOT_FOUND', '指定主题不在该任务的当前轮次中');
     }
     if (!selected && !job.directoryCursor) job.directoryCursor = this.legacyDirectoryCursor(job);
+    if (job.research?.retryDirectory && job.directoryCursor?.pass === 2) {
+      job.directoryCursor = job.research.retryDirectory;
+      job.directoryPasses = job.directoryCursor.pass;
+      delete job.research.retryDirectory;
+    }
     job.run++;
     job.status = 'running';
     job.desiredRunning = true;
     job.startedAt = new Date().toISOString();
     delete job.endedAt;
     delete job.message;
-    if (!selected) job.issues = [];
-    job.requests = 0;
+    if (!selected && !job.research?.retryDirectory) job.issues = [];
+    if (!job.research) job.requests = 0;
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      this.db.prepare(`INSERT INTO topics(job,run,id,data,state,result,error)
-        SELECT job,?,id,data,state,result,error FROM topics WHERE job=? AND run=?`)
+      this.db.prepare(`INSERT INTO topics(job,run,id,data,state,result,error,priority)
+        SELECT job,?,id,data,state,result,error,priority FROM topics WHERE job=? AND run=?`)
         .run(job.run, job.id, previous);
       /* 进程中断时遗留的 working 没有仍在执行的请求，应恢复为 pending。 */
-      this.db.prepare(`UPDATE topics SET state='pending',result=NULL,error=NULL
+      this.db.prepare(`UPDATE topics SET state='pending',error=NULL
         WHERE job=? AND run=? AND state='working'`).run(job.id, job.run);
       if (selected) {
         const placeholders = selected.map(() => '?').join(',');
         this.db.prepare(`UPDATE topics SET state='pending',result=NULL,error=NULL
           WHERE job=? AND run=? AND id IN (${placeholders})`).run(job.id, job.run, ...selected);
       } else {
-        this.db.prepare(`UPDATE topics SET state='pending',result=NULL,error=NULL
+        this.db.prepare(`UPDATE topics SET state='pending',error=NULL
           WHERE job=? AND run=? AND state='error'`).run(job.id, job.run);
       }
       this.save(job);
@@ -173,9 +200,11 @@ export class Store {
   }
 
   /* 加入待扫描主题；同一轮重复发现时忽略，保留已有处理状态。 */
-  add(job: Job, topic: Topic) {
-    this.db.prepare(`INSERT OR IGNORE INTO topics(job,run,id,data,state) VALUES(?,?,?,?,'pending')`)
-      .run(job.id, job.run, topic.id, JSON.stringify(topic));
+  add(job: Job, topic: Topic, priority = 0) {
+    this.db.prepare(`INSERT INTO topics(job,run,id,data,state,priority) VALUES(?,?,?,?,'pending',?)
+      ON CONFLICT(job,run,id) DO UPDATE SET priority=excluded.priority
+      WHERE excluded.priority > topics.priority AND topics.state='pending' AND json_extract(topics.data,'$.employmentPage') IS NULL`)
+      .run(job.id, job.run, topic.id, JSON.stringify(topic), priority);
   }
 
   /* 返回本轮尚未领取的主题数，供目录发现流程判断是否应等待工作协程。 */
@@ -185,17 +214,40 @@ export class Store {
   }
 
   /*
-   * 领取 ID 最小的待处理主题并立即标记为 working；队列为空时返回 undefined。
+   * 问答任务优先领取高相关主题，普通扫描仍按主题 ID 领取。
    * 查询和更新均为同步操作且中间没有 await，在当前单进程内不会被其他协程插入。
    */
   claim(job: Job, topicIds?: readonly number[]): Topic | undefined {
     const selected = topicIds?.length ? ` AND id IN (${topicIds.map(() => '?').join(',')})` : '';
     const row = this.db.prepare(`SELECT id,data FROM topics
-      WHERE job=? AND run=? AND state='pending'${selected} ORDER BY id LIMIT 1`)
+      WHERE job=? AND run=? AND state='pending'${selected} ORDER BY ${job.research ? 'priority DESC,' : ''} id LIMIT 1`)
       .get(job.id, job.run, ...(topicIds ?? []));
     if (!row) return;
     this.db.prepare(`UPDATE topics SET state='working' WHERE job=? AND run=? AND id=?`).run(job.id, job.run, row.id!);
     return JSON.parse(String(row.data));
+  }
+
+  saveEmploymentPage(job: Job, topic: Topic, state: TopicState, match: Match | undefined, priority: number) {
+    this.db.prepare('UPDATE topics SET data=?, state=?, result=?, error=NULL, priority=? WHERE job=? AND run=? AND id=?')
+      .run(JSON.stringify(topic), state, match ? JSON.stringify(match) : null, priority, job.id, job.run, topic.id);
+  }
+
+  releaseEmploymentPage(job: Job, id: number, state: 'pending' | 'error', message: string) {
+    this.db.prepare('UPDATE topics SET state=?,error=? WHERE job=? AND run=? AND id=?').run(state, message, job.id, job.run, id);
+  }
+
+  employmentMatchCount(job: Job): number {
+    return Number(this.db.prepare(`SELECT COUNT(*) AS n FROM topics WHERE job=? AND run=? AND json_extract(result,'$.relevance') IS NOT NULL`)
+      .get(job.id, job.run)!.n);
+  }
+
+  employmentAnswers(jobId: string): EmploymentAnswer[] {
+    return this.db.prepare('SELECT data FROM employment_answers WHERE job=? ORDER BY run DESC').all(jobId)
+      .map(row => JSON.parse(String(row.data)));
+  }
+
+  saveEmploymentAnswer(jobId: string, answer: EmploymentAnswer) {
+    this.db.prepare('INSERT OR REPLACE INTO employment_answers VALUES(?,?,?)').run(jobId, answer.run, JSON.stringify(answer));
   }
 
   /* 写回主题信息、处理结论和可选命中或错误；中断时也可放回 pending。 */
@@ -244,6 +296,9 @@ export class Store {
 
   /* 按主题 ID 分页读取命中；默认当前轮，指定 run 可查历史，limit=-1 导出全部。 */
   results(job: Job, from = 0, limit = 100, run = job.run): Match[] {
+    if (job.research) return this.db.prepare(`SELECT result FROM topics WHERE job=? AND run=? AND json_extract(result,'$.relevance') IS NOT NULL
+      ORDER BY json_extract(result,'$.relevance') DESC,id LIMIT ? OFFSET ?`).all(job.id, run, limit, from)
+      .map(row => JSON.parse(String(row.result)));
     return this.db.prepare(`SELECT result FROM topics WHERE job=? AND run=? AND state='matched' ORDER BY id LIMIT ? OFFSET ?`)
       .all(job.id, run, limit, from).map(row => JSON.parse(String(row.result)));
   }

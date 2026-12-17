@@ -35,6 +35,9 @@ test('模拟 Chrome 扩展 → WebSocket → 扫描 → HTTP/CLI 完整链路与
     ws.send(JSON.stringify({ type: 'hello', token: app.token, session: fixture.session(), extensionVersion: '0.2.3' }));
     assert.equal(JSON.parse(String((await ready)[0])).type, 'ready');
     /* 模拟扩展处理心跳和只读资源请求，并把 Fixture 响应传回桥。 */
+    const unsupported = await app.bridge.read({ kind: 'topicSearch', id: 235, from: 0, size: 20, keyword: '就业' });
+    assert.equal(unsupported.status, 400);
+    assert.match(unsupported.error!, /重新加载/);
     ws.on('message', async raw => {
       const m = JSON.parse(String(raw));
       if (m.type === 'ping') ws.send(JSON.stringify({ type: 'pong' }));

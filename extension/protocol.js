@@ -50,8 +50,12 @@ export function resourcePath(r) {
   if (r.kind === 'board') return `/board/${r.id}`;
   if (r.kind === 'topic') return `/topic/${r.id}`;
   if (r.kind === 'pinned') return `/topic/toptopics?boardid=${r.id}`;
-  if (!['topics', 'posts'].includes(r.kind) || !Number.isSafeInteger(r.from) || r.from < 0 ||
+  if (!['topics', 'posts', 'topicSearch'].includes(r.kind) || !Number.isSafeInteger(r.from) || r.from < 0 ||
       !Number.isSafeInteger(r.size) || r.size < 1 || r.size > (r.kind === 'posts' ? 10 : 20)) throw new Error('无效分页参数');
+  if (r.kind === 'topicSearch') {
+    if (typeof r.keyword !== 'string' || !r.keyword.trim() || r.keyword.length > 80) throw new Error('无效主题检索词');
+    return `/topic/search/board/${r.id}?keyword=${encodeURIComponent(r.keyword)}&size=${r.size}&from=${r.from}`;
+  }
   return r.kind === 'topics' ? `/Board/${r.id}/topic?from=${r.from}&size=${r.size}` : `/Topic/${r.id}/post?from=${r.from}&size=${r.size}`;
 }
 

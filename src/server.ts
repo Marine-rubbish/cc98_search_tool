@@ -8,8 +8,9 @@ import { Store } from './store.js';
 import { Scanner } from './scanner.js';
 import { parseOptions, errorInfo, ScanError } from './types.js';
 import { suggestQuery } from './dictionary.js';
-import { createSummarizer, summaryBatchSize, type SummaryOptions } from './summarizer.js';
+import { createEmploymentPlanner, createSummarizer, summaryBatchSize, type SummaryOptions } from './summarizer.js';
 import { SummaryRunner } from './summary-runner.js';
+import { EmploymentAnswers } from './employment-answers.js';
 import type { CommunityAlias, Transport } from './types.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -79,11 +80,13 @@ export async function startServer(options: {
   let origin = '';
   let scanner: Scanner;
   let reports: SummaryRunner;
+  let answers: EmploymentAnswers;
   const server = createServer((req, res) => { void handle(req, res); });
   const bridge = new Bridge(server, secret);
   const transport = options.transport ?? bridge;
   const apiKey = options.summary?.apiKey ?? (process.env.DEEPSEEK_API_KEY?.trim() || await readDeepSeekKey(dataDir));
-  const summarizer = createSummarizer(transport, { ...options.summary, apiKey });
+  const modelOptions = { ...options.summary, apiKey };
+  const summarizer = createSummarizer(transport, modelOptions);
 
   /* 为任务详情补充当前轮次计数和主题级失败项。 */
   const summary = (id: string) => {
@@ -130,24 +133,33 @@ export async function startServer(options: {
             summaryBatchSize,
           });
         }
-        if (req.method === 'GET' && path === '/api/boards') return json(res, await scanner.boards());
+        if (req.method === 'GET' && path === '/api/boards') return json(res, await scanner.boards(url.searchParams.get('cached') === '1'));
         /* 分组建议只查本地词典，不要求扩展连接，也不读取论坛。 */
         if (req.method === 'POST' && path === '/api/query/suggest') return json(res, suggestQuery(await body(req)));
         if (req.method === 'GET' && path === '/api/jobs') return json(res, store.list().map(job => summary(job.id)));
         if (req.method === 'POST' && path === '/api/jobs') return json(res, await scanner.start(parseOptions(await body(req))), 201);
 
         /* 单个任务的详情、结果、导出、控制和历史共用一条受限路由。 */
-        const match = path.match(/^\/api\/jobs\/([a-zA-Z0-9-]+)(?:\/(results|export|cancel|resume|history|pause|summarize))?$/);
+        const match = path.match(/^\/api\/jobs\/([a-zA-Z0-9-]+)(?:\/(results|export|cancel|resume|history|pause|summarize|answer))?$/);
         if (match) {
           const id = match[1]!, action = match[2];
           const job = store.get(id);
           if (req.method === 'GET' && !action) return json(res, summary(id));
           if (req.method === 'GET' && action === 'history') return json(res, store.history(job));
+          if (action === 'answer' && req.method === 'GET') return json(res, store.employmentAnswers(id));
+          if (action === 'answer' && req.method === 'POST') {
+            const input = await body(req) as { run?: unknown } | null;
+            if (typeof input?.run !== 'number' || !Number.isSafeInteger(input.run) || input.run < 1)
+              throw new ScanError('INPUT', '请提供当前问答任务轮次');
+            const answer = answers.start(store.get(id), input.run);
+            return json(res, answer, answer.status === 'generating' ? 202 : 200);
+          }
           if (req.method === 'GET' && action === 'summarize') {
             const run = numberParam(url.searchParams.get('run'), job.run, Number.MAX_SAFE_INTEGER);
             return json(res, url.searchParams.get('result') === '1' ? reports.result(id, run) : reports.status(id, run));
           }
           if (req.method === 'POST' && action === 'summarize') {
+            if (job.research) throw new ScanError('INPUT', '请在问答任务中使用「基于已有结果回答」');
             const input = await body(req) as { run?: unknown; action?: unknown; mode?: unknown } | null;
             const run = input?.run;
             if (typeof run !== 'number' || !Number.isSafeInteger(run) || run < 1)
@@ -168,7 +180,8 @@ export async function startServer(options: {
             const candidateFrom = action === 'export' ? 0 : numberParam(url.searchParams.get('candidateFrom'), from, Number.MAX_SAFE_INTEGER);
             const state = summary(id);
             return json(res, { job: state, results: store.results(job, offset, limit),
-              total: state.counts.matched, from: offset,
+              ...(job.research && { answers: store.employmentAnswers(id) }),
+              total: job.research ? store.employmentMatchCount(job) : state.counts.matched, from: offset,
               candidates: store.candidates(job, candidateFrom, limit), candidateTotal: state.counts.candidate, candidateFrom });
           }
           if (req.method === 'POST' && (action === 'cancel' || action === 'pause')) return json(res, await scanner.cancel(id, action === 'pause'));
@@ -182,6 +195,7 @@ export async function startServer(options: {
       const files: Record<string, [string, string]> = {
         '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'],
         '/query-editor.js': ['query-editor.js', 'text/javascript'],
+        '/employment.js': ['employment.js', 'text/javascript'],
       };
       const file = files[path];
       if (req.method !== 'GET' || !file) return json(res, { error: '页面不存在' }, 404);
@@ -213,8 +227,15 @@ export async function startServer(options: {
     server.close();
     throw error;
   }
-  scanner = new Scanner(store, transport, options.publicAliasSearch);
+  answers = new EmploymentAnswers(store, summarizer);
+  scanner = new Scanner(store, transport, options.publicAliasSearch, {
+    enabled: summarizer.enabled, plan: createEmploymentPlanner(modelOptions), answer: job => answers.start(job, job.run),
+  });
   reports = new SummaryRunner(store, summarizer);
+  for (const job of store.list()) {
+    if (job.research && ['finished_unverified', 'partial'].includes(job.status) &&
+        !store.employmentAnswers(job.id).some(answer => answer.run === job.run)) answers.start(job, job.run);
+  }
   /* CLI 通过该文件发现服务地址并携带同一配对码调用 API。 */
   await writeFile(resolve(dataDir, 'server.json'), JSON.stringify({ origin, token: secret, pid: process.pid }), { mode: 0o600 });
   return {
@@ -223,6 +244,7 @@ export async function startServer(options: {
     async close() {
       await reports.close();
       await scanner.shutdown();
+      await answers.close();
       await bridge.close();
       await new Promise<void>((done, reject) => { server.close(error => error ? reject(error) : done()); server.closeIdleConnections(); });
       store.close();
