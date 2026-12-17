@@ -69,7 +69,14 @@ export function dependencyInstallCommand(platform) {
 /* 返回各桌面系统的浏览器打开命令；Linux 缺少统一可用入口时只打印地址。 */
 export function browserLaunchCommand(platform, origin) {
   if (platform === 'darwin') return { command: '/usr/bin/open', args: ['-a', 'Google Chrome', origin] };
-  if (platform === 'win32') return { command: 'cmd.exe', args: ['/d', '/s', '/c', `start "" "${origin}"`] };
+  if (platform === 'win32') {
+    // cmd 的 start 把第一对引号当作窗口标题，Node 默认会在引号前加反斜杠。
+    if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw new Error('无效的本地服务地址');
+    return {
+      command: 'cmd.exe', args: ['/d', '/s', '/c', `start "" "${origin}"`],
+      options: { windowsVerbatimArguments: true },
+    };
+  }
 }
 
 async function launchBrowser(origin) {
@@ -78,7 +85,7 @@ async function launchBrowser(origin) {
     console.log(`请在 Chrome 打开 ${origin}`);
     return;
   }
-  try { await run(launch.command, launch.args, { stdio: 'ignore' }); }
+  try { await run(launch.command, launch.args, { ...launch.options, stdio: 'ignore' }); }
   catch { throw new Error(`服务已启动，请安装或打开 Chrome 后访问 ${origin}`); }
 }
 

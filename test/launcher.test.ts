@@ -27,7 +27,9 @@ test('启动器为 macOS 和 Windows 选择对应的浏览器打开命令', () =
   assert.deepEqual(browserLaunchCommand('win32', origin), {
     command: 'cmd.exe',
     args: ['/d', '/s', '/c', `start "" "${origin}"`],
+    options: { windowsVerbatimArguments: true },
   });
+  assert.throws(() => browserLaunchCommand('win32', origin + '&echo invalid'), /无效的本地服务地址/);
   assert.equal(browserLaunchCommand('linux', origin), undefined);
   assert.deepEqual(dependencyInstallCommand('win32'), {
     command: 'cmd.exe',
@@ -37,6 +39,16 @@ test('启动器为 macOS 和 Windows 选择对应的浏览器打开命令', () =
     command: 'npm',
     args: ['ci', '--include=dev', '--no-audit', '--no-fund'],
   });
+});
+
+test('Windows 的 cmd 收到原样的 start 标题和地址', { skip: process.platform !== 'win32' }, async () => {
+  const origin = 'http://127.0.0.1:12345';
+  const launch = browserLaunchCommand('win32', origin)!;
+  // 让 cmd 回显实际收到的命令，避免在测试中打开浏览器。
+  const args = [...launch.args];
+  args.splice(args.indexOf('/c') + 1, 0, 'echo');
+  const { stdout } = await promisify(execFile)(launch.command, args, { ...launch.options, encoding: 'utf8' });
+  assert.equal(stdout.trim(), `start "" "${origin}"`);
 });
 
 test('启动器进程退出后服务仍可用，重复打开复用进程并保留原任务', async () => {
