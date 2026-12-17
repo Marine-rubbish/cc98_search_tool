@@ -1,0 +1,32 @@
+name: GitHub Release
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yml
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-x64
+      - name: Check archive and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          zip="CC98-Search-${TAG}-windows-x64.zip"
+          sha256sum --check "$zip.sha256"
+          gh release create "$TAG" "$zip" "$zip.sha256" --verify-tag \
+            --title "CC98 帖子搜索 $TAG" --generate-notes \
+            --notes "Windows x64 用户请下载 $zip 并完整解压。按使用说明加载 extension 文件夹，然后双击「启动搜索.cmd」。已内置 Node.js，AI 功能需自备 DeepSeek API Key。"

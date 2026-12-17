@@ -7,7 +7,7 @@ import { parseQuery } from './query.js';
 
 const defaults = fileURLToPath(new URL('../.cc98', import.meta.url));
 
-/* CLI 的标准输出始终为 JSON，便于 Aime 或其他脚本稳定解析。 */
+/* CLI 的标准输出始终为 JSON，便于本机脚本稳定解析。 */
 const output = (v: unknown) => console.log(JSON.stringify(v, null, 2));
 
 /* 解析命令行，启动本地服务或通过 server.json 调用已运行的 HTTP API。 */

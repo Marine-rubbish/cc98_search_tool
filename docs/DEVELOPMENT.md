@@ -2,6 +2,12 @@
 
 [返回用户使用说明](../README.md) · [系统架构](ARCHITECTURE.md)
 
+## Windows x64 发布
+
+在 Windows x64 下用 Node.js 24 x64 运行 `npm ci` 和 `npm run release:windows`。脚本把当前 Node.js 可执行文件、对应版本的官方 LICENSE、打包后的应用及依赖许可、网页和扩展放入 ZIP。离线构建时可将 `CC98_NODE_LICENSE` 指向同版本的 Node.js LICENSE。构建脚本会在仓库外解压，验证启动、服务复用、页面资源和停止，成功后把 ZIP 和 SHA-256 校验文件写入 `dist/`。
+
+推送到 main、发起 PR 或手动运行 Windows package 工作流会执行类型检查、专项测试和打包验证，产物保留 7 天。发布时先确认目标提交的 `package.json` 与锁文件版本，推送与版本对应的标签，例如 `git tag v0.1.0` 和 `git push origin v0.1.0`。GitHub Release 工作流会重新构建、核对标签和校验和，然后创建正式 Release 并附上这两个文件。
+
 ## 系统结构
 
 ```text
@@ -298,4 +304,4 @@ node --check extension/protocol.js
 ## 相关文档
 
 - [系统架构](ARCHITECTURE.md)
-- [Aime 调用说明](aime.md)
+- [本机 Agent 调用说明](agent.md)

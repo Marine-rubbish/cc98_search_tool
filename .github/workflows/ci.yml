@@ -1,0 +1,38 @@
+name: Windows package
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          architecture: x64
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Test search, extension, AI and archive
+        run: node --import tsx --test test/query.test.ts test/faceted.test.ts test/extension.test.ts test/employment.test.ts test/archive.test.ts
+      - name: Build and verify extracted Windows package
+        run: npm run release:windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+          retention-days: 7

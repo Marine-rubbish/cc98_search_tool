@@ -5,3 +5,7 @@ dist/
 .DS_Store
 test-artifacts/
 .internal/
+.env
+.env.*
+cc98-*.json
+cc98-*.jsonl

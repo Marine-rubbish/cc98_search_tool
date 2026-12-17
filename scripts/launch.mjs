@@ -7,7 +7,9 @@ import { parseArgs } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const require = createRequire(resolve(root, 'package.json'));
+// 发布构建将此标志替换为 true，源码启动仍使用 tsx。
+const portable = import.meta.portable === true;
+const dependenciesFromRoot = createRequire(resolve(root, 'package.json'));
 
 /* 只接受本服务写出的环回地址，禁止把本地凭据带到其他地址。 */
 async function settingsIn(dataDir) {
@@ -45,7 +47,7 @@ function run(command, args, options = {}) {
 async function dependencies() {
   const pkg = JSON.parse(await readFile(resolve(root, 'package.json'), 'utf8'));
   try {
-    for (const name of [...Object.keys(pkg.dependencies), 'tsx']) require.resolve(name);
+    for (const name of [...Object.keys(pkg.dependencies), 'tsx']) dependenciesFromRoot.resolve(name);
     return;
   } catch { /* 首次运行时安装锁文件指定的依赖。 */ }
   console.log('首次运行，正在安装依赖…');
@@ -96,7 +98,7 @@ export async function launch({ dataDir = resolve(root, '.cc98'), port, openBrows
     if (openBrowser) await launchBrowser(service.origin);
     return { ...service, started: false };
   }
-  await dependencies();
+  if (!portable) await dependencies();
   const saved = await settingsIn(dataDir);
   const selectedPort = port ?? (saved ? Number(new URL(saved.origin).port) : 9876);
   if (!Number.isInteger(selectedPort) || selectedPort < 1024 || selectedPort > 65535)
@@ -107,9 +109,10 @@ export async function launch({ dataDir = resolve(root, '.cc98'), port, openBrows
   let child;
   let failed = false;
   try {
-    child = spawn(process.execPath, ['--import', pathToFileURL(require.resolve('tsx')).href,
-      resolve(root, 'src/cli.ts'), 'start', '--port', String(selectedPort), '--data-dir', dataDir], {
-      cwd: root, detached: true, stdio: ['ignore', log.fd, log.fd],
+    const entry = portable ? [resolve(root, 'app/cli.mjs')]
+      : ['--import', pathToFileURL(dependenciesFromRoot.resolve('tsx')).href, resolve(root, 'src/cli.ts')];
+    child = spawn(process.execPath, [...entry, 'start', '--port', String(selectedPort), '--data-dir', dataDir], {
+      cwd: root, detached: true, windowsHide: true, stdio: ['ignore', log.fd, log.fd],
     });
     child.once('error', () => { failed = true; });
     child.once('exit', () => { failed = true; });

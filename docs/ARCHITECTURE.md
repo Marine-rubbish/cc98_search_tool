@@ -1,6 +1,6 @@
 # CC98 帖子搜索架构
 
-[返回用户说明](../README.md) · [开发者文档](DEVELOPMENT.md) · [Aime 调用说明](aime.md)
+[返回用户说明](../README.md) · [开发者文档](DEVELOPMENT.md) · [本机 Agent 调用说明](agent.md)
 
 ## 设计目标
 
@@ -19,7 +19,7 @@
 ```mermaid
 flowchart LR
     User[用户] --> Web[本地搜索页]
-    Agent[CLI / Aime] --> CLI[JSON CLI]
+    Agent[本机 Agent] --> CLI[JSON CLI]
     Operator[长跑测试] --> Soak[Soak Runner]
 
     subgraph Local[本机 Node.js 服务]
@@ -73,7 +73,7 @@ flowchart LR
 |-- docs/
 |   |-- ARCHITECTURE.md          # 系统结构、运行流程和设计边界
 |   |-- DEVELOPMENT.md           # 开发环境、命令、API 和验证方法
-|   `-- aime.md                  # Aime 与其他本机 Agent 的调用说明
+|   `-- agent.md                 # 本机 Agent 的调用说明
 |
 |-- scripts/
 |   |-- launch.mjs               # 安装依赖、启动或复用服务并打开页面

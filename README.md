@@ -4,16 +4,29 @@
 
 工具通过你已登录的 Chrome 标签页只读访问 CC98，结果和进度保存在本机。支持 CC98 官方站点和浙大 WebVPN。
 
-> 当前为本地开发版，需要手动加载 Chrome 扩展，尚未发布到 Chrome 应用商店。
+## Windows x64 快速开始
 
-## 使用前准备
+1. 在 [GitHub Releases](https://github.com/Marine-rubbish/cc98_search_tool/releases) 的 Assets 中下载 `CC98-Search-v版本号-windows-x64.zip`。完整解压到有写入权限的固定目录。免安装包已内置 Node.js，页面上的 Source code 压缩包供开发者使用。
+2. 在 Chrome 116 或更高版本打开 `chrome://extensions/`，开启「开发者模式」，点击「加载已解压的扩展程序」，选择解压后的 `extension` 文件夹。
+3. 在同一 Chrome 中登录 CC98，双击 **启动搜索.cmd**。如果默认浏览器不同，请在 Chrome 打开 [本地搜索页](http://127.0.0.1:9876)。显示「Chrome 已连接」后即可搜索。
+
+退出时双击 **停止服务.cmd**。升级前请先停止服务并备份程序目录下的 `.cc98`，再覆盖程序并重新加载扩展。详见 [Windows 免安装版说明](docs/windows.md)。
+
+| 想做什么 | 使用方式 |
+|---|---|
+| 查找标题或回复中的关键词 | 选择版面，使用单关键词或多关键词组合 |
+| 查找公司的不同叫法 | 开启社区别称，查看匹配词及候选 |
+| 根据原帖回答就业问题 | 选择「AI 问就业」，暂停后可基于已有楼层回答 |
+| 在本地分析完整讨论 | 暂停或结束搜索，点击「采集全文」，导出 JSON 或 JSONL |
+
+普通搜索和全文采集可直接使用。AI 问答和总结需自行配置 DeepSeek API Key，选中的论坛材料会发送给 DeepSeek。请按论坛规则使用，并妥善保管本地数据。
+
+## 从源码运行
 
 - macOS、Linux 或 Windows
 - Node.js 24 或更新版本
 - Chrome 116 或更新版本
 - 已登录 CC98 的 Chrome 标签页
-
-## 开始使用
 
 ### 启动搜索页
 
@@ -38,8 +51,6 @@ npm run open
 ```
 
 首次运行会自动安装依赖并启动后台服务。重复运行会复用已经启动的服务。默认地址为 <http://127.0.0.1:9876>，后台日志位于 `.cc98/server.log`。
-
-Windows 启动入口和浏览器打开逻辑已经实现，但尚未在真实 Windows 环境完成验证。
 
 ### 停止搜索服务
 
@@ -71,7 +82,7 @@ Windows 可以双击 **`stop-cc98-search.cmd`**，也可以运行：
 
 更新扩展代码后，请在扩展管理页点击一次「重新加载」。当前扩展版本为 **0.2.5**。
 
-### 发起搜索
+## 发起搜索
 
 1. 输入关键词。
 2. 选择版面。默认的「就业」包含求职广场和实习兼职。
@@ -230,4 +241,4 @@ WebVPN 登录和 CC98 登录是两层认证。请确认 WebVPN 内的 CC98 页�
 
 - [系统架构](docs/ARCHITECTURE.md)
 - [开发者文档](docs/DEVELOPMENT.md)
-- [Aime 调用说明](docs/aime.md)
+- [本机 Agent 调用说明](docs/agent.md)
