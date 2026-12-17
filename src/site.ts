@@ -106,14 +106,30 @@ export class Site {
   async pinned(id: number) { return array(await this.read({ kind: 'pinned', id })).map(parseTopic); }
 
   /* 从指定偏移量读取最多 10 个楼层，校验楼层字段及可选的所属主题 ID。 */
-  async posts(id: number, from: number): Promise<Post[]> {
+  async posts(id: number, from: number, includeMetadata = false): Promise<Post[]> {
     return array(await this.read({ kind: 'posts', id, from, size: 10 })).map(value => {
       const p = object(value);
       if (p.topicId !== undefined && p.topicId !== id) throw new ScanError('SCHEMA', '楼层所属主题不一致');
       /* 删除楼层可能没有正文，仍保留 ID 和楼层号供扫描器检查分页连续性。 */
       return { id: integer(p.id, 1), floor: integer(p.floor, 1), isDeleted: p.isDeleted === true,
         content: p.isDeleted === true ? '' : text(p.content),
-        contentType: typeof p.contentType === 'number' ? p.contentType : undefined };
+        contentType: typeof p.contentType === 'number' ? p.contentType : undefined,
+        ...(includeMetadata && postMetadata(p)) };
     });
   }
+}
+
+function postMetadata(p: Record<string, unknown>) {
+  const time = p.time ?? p.postTime ?? p.createdAt;
+  const edited = p.lastUpdateTime ?? p.editTime;
+  const author = p.isTopicAuthor ?? p.isAuthor;
+  const reply = p.parentId ?? p.replyTo;
+  return {
+    createdAt: typeof time === 'string' ? time : undefined,
+    editedAt: typeof edited === 'string' ? edited : undefined,
+    isAnonymous: typeof p.isAnonymous === 'boolean' ? p.isAnonymous : undefined,
+    isAuthor: typeof author === 'boolean' ? author : undefined,
+    authorId: p.isAnonymous === false && Number.isSafeInteger(p.userId) && Number(p.userId) > 0 ? String(p.userId) : undefined,
+    replyTo: Number.isSafeInteger(reply) && Number(reply) > 0 ? Number(reply) : undefined,
+  };
 }

@@ -49,7 +49,11 @@ export interface Topic {
   employmentPage?: EmploymentProgress;
 }
 /* 楼层号从 1 开始；contentType 为 0 时按 UBB 解析，为 1 时按 Markdown 解析。 */
-export interface Post { id: number; floor: number; content: string; isDeleted: boolean; contentType?: number }
+export interface Post {
+  id: number; floor: number; content: string; isDeleted: boolean; contentType?: number;
+  createdAt?: string; editedAt?: string; isAnonymous?: boolean; isAuthor?: boolean;
+  authorId?: string; replyTo?: number;
+}
 /* finished_unverified 表示已发现主题均有结论；partial 表示仍有读取问题或未处理项。 */
 export type JobStatus =
   | 'running'

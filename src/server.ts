@@ -11,6 +11,8 @@ import { suggestQuery } from './dictionary.js';
 import { createEmploymentPlanner, createSummarizer, summaryBatchSize, type SummaryOptions } from './summarizer.js';
 import { SummaryRunner } from './summary-runner.js';
 import { EmploymentAnswers } from './employment-answers.js';
+import { ArchiveRunner } from './archive-runner.js';
+import { exportArchive } from './archive-export.js';
 import type { CommunityAlias, Transport } from './types.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -79,6 +81,7 @@ export async function startServer(options: {
   let store: Store;
   let origin = '';
   let scanner: Scanner;
+  let archives: ArchiveRunner;
   let reports: SummaryRunner;
   let answers: EmploymentAnswers;
   const server = createServer((req, res) => { void handle(req, res); });
@@ -128,6 +131,7 @@ export async function startServer(options: {
             connected,
             connection: transport === bridge ? bridge.diagnostics() : { connected },
             busy: scanner.busy(),
+            collecting: archives.busy(),
             defaultConcurrency: 20,
             summaryEnabled: summarizer.enabled,
             summaryBatchSize,
@@ -139,6 +143,22 @@ export async function startServer(options: {
         if (req.method === 'GET' && path === '/api/jobs') return json(res, store.list().map(job => summary(job.id)));
         if (req.method === 'POST' && path === '/api/jobs') return json(res, await scanner.start(parseOptions(await body(req))), 201);
 
+        const archive = path.match(/^\/api\/archives\/([a-zA-Z0-9-]+)(?:\/(pause|resume|retry|cancel|export))?$/);
+        if (archive) {
+          const id = archive[1]!, action = archive[2];
+          if (req.method === 'GET' && !action) return json(res, store.archives.status(id));
+          if (req.method === 'GET' && action === 'export')
+            return await exportArchive(resolve(dataDir, 'tasks.sqlite'), id, url.searchParams.get('format') ?? 'json', res);
+          if (req.method === 'POST' && (action === 'pause' || action === 'cancel'))
+            return json(res, await archives.stop(id, action === 'cancel'));
+          if (req.method === 'POST' && (action === 'resume' || action === 'retry'))
+            return json(res, archives.resume(id, action === 'retry'), 202);
+        }
+        const collect = path.match(/^\/api\/jobs\/([a-zA-Z0-9-]+)\/archive$/);
+        if (collect && req.method === 'POST') {
+          const input = await body(req) as { run?: unknown } | null;
+          return json(res, archives.start(store.get(collect[1]!), input?.run), 202);
+        }
         /* 单个任务的详情、结果、导出、控制和历史共用一条受限路由。 */
         const match = path.match(/^\/api\/jobs\/([a-zA-Z0-9-]+)(?:\/(results|export|cancel|resume|history|pause|summarize|answer))?$/);
         if (match) {
@@ -180,6 +200,7 @@ export async function startServer(options: {
             const candidateFrom = action === 'export' ? 0 : numberParam(url.searchParams.get('candidateFrom'), from, Number.MAX_SAFE_INTEGER);
             const state = summary(id);
             return json(res, { job: state, results: store.results(job, offset, limit),
+              ...(action === 'results' && { archives: store.archives.list(id) }),
               ...(job.research && { answers: store.employmentAnswers(id) }),
               total: job.research ? store.employmentMatchCount(job) : state.counts.matched, from: offset,
               candidates: store.candidates(job, candidateFrom, limit), candidateTotal: state.counts.candidate, candidateFrom });
@@ -196,6 +217,7 @@ export async function startServer(options: {
         '/': ['index.html', 'text/html'], '/app.js': ['app.js', 'text/javascript'], '/style.css': ['style.css', 'text/css'],
         '/query-editor.js': ['query-editor.js', 'text/javascript'],
         '/employment.js': ['employment.js', 'text/javascript'],
+        '/archive.js': ['archive.js', 'text/javascript'],
       };
       const file = files[path];
       if (req.method !== 'GET' || !file) return json(res, { error: '页面不存在' }, 404);
@@ -203,6 +225,7 @@ export async function startServer(options: {
       res.writeHead(200, { 'Content-Type': `${file[1]}; charset=utf-8` });
       res.end(data);
     } catch (error) {
+      if (res.headersSent || res.destroyed) return res.destroy();
       const info = errorInfo(error);
       /* 可预期的输入、资源和忙碌错误映射到明确状态，其余错误返回服务不可用。 */
       const status = { NOT_FOUND: 404, INPUT: 400, BUSY: 409, SUMMARY_SESSION: 409, SUMMARY_NO_EVIDENCE: 422,
@@ -228,9 +251,10 @@ export async function startServer(options: {
     throw error;
   }
   answers = new EmploymentAnswers(store, summarizer);
+  archives = new ArchiveRunner(store, transport, secret, () => scanner.busy());
   scanner = new Scanner(store, transport, options.publicAliasSearch, {
     enabled: summarizer.enabled, plan: createEmploymentPlanner(modelOptions), answer: job => answers.start(job, job.run),
-  });
+  }, () => archives.busy());
   reports = new SummaryRunner(store, summarizer);
   for (const job of store.list()) {
     if (job.research && ['finished_unverified', 'partial'].includes(job.status) &&
@@ -242,6 +266,7 @@ export async function startServer(options: {
     origin, token: secret, store, scanner, bridge,
     /* 按扫描器、桥、HTTP、数据库的顺序释放资源，活动任务会先落盘为暂停。 */
     async close() {
+      await archives.close();
       await reports.close();
       await scanner.shutdown();
       await answers.close();

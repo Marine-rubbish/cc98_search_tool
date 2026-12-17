@@ -24,15 +24,16 @@ export class Scanner {
   private active?: { job: Job; abort: AbortController; done: Promise<void> };
   private recovery?: { jobId: string; promise: Promise<void> };
   private starting = false;
+  private unsubscribe: () => void;
 
   /* 注入持久化存储和浏览器传输；Scanner 不直接依赖 SQLite 或 WebSocket 细节。 */
   constructor(readonly store: Store, private transport: Transport, private publicAliases = createPublicAliasSearch(),
-    private employment?: EmploymentTools) {
-    this.transport.onSession(session => this.resumeDesired(session));
+    private employment?: EmploymentTools, private collecting = () => false) {
+    this.unsubscribe = this.transport.onSession(session => this.resumeDesired(session));
   }
 
   /* 启动准备阶段和实际扫描阶段都算忙碌，用于拒绝并行任务和目录刷新。 */
-  busy() { return this.starting || !!this.active; }
+  busy() { return this.starting || !!this.active || this.collecting(); }
 
   /* 使用低并发读取当前账号可见的版面目录，扫描期间禁止刷新。 */
   async boards(preferCached = false): Promise<Board[]> {
@@ -133,6 +134,7 @@ export class Scanner {
 
   /* 服务关闭时保留运行意图，使同账号扩展重连后继续当前轮次。 */
   async shutdown() {
+    this.unsubscribe();
     if (!this.active) return;
     this.active.job.status = 'paused';
     this.active.job.desiredRunning = true;

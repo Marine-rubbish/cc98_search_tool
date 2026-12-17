@@ -57,6 +57,14 @@
         <div class="metrics"><div><strong id="matched">0</strong><span>命中主题</span></div><div><strong id="processed">0</strong><span>已处理</span></div><div><strong id="pending">0</strong><span>待处理 / 读取中</span></div><div><strong id="failed">0</strong><span>读取问题</span></div></div>
         <p id="progress" class="muted"></p><p id="coverage" class="coverage"></p>
         <details id="failurePanel" hidden><summary>查看读取问题</summary><ul id="failures"></ul></details>
+        <section id="archivePanel" class="summary-panel" aria-label="全文采集" hidden>
+          <div class="archive-heading">
+            <strong>全文采集</strong>
+            <button type="button" class="secondary" id="archiveStart">采集全文</button>
+          </div>
+          <p class="muted" id="archiveHint"></p>
+          <div id="archiveTasks"></div>
+        </section>
         <section id="employmentResult" class="summary-panel employment-result" aria-label="就业问答" hidden>
           <h3>就业问答</h3>
           <p id="planTerms" class="muted"></p>

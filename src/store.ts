@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
+import { ArchiveStore } from './archive-store.js';
 import { randomUUID } from 'node:crypto';
 import type { Board, CommunityAlias, Counts, DirectoryCursor, Job, Match, SearchOptions, Session, Topic, TopicState } from './types.js';
 import { queryKey } from './query.js';
@@ -12,11 +13,13 @@ import type { EmploymentAnswer } from './employment-answers.js';
  * 主题按任务、轮次、主题 ID 唯一，避免置顶和重叠分页产生重复结果。
  */
 export class Store {
+  readonly archives: ArchiveStore;
   private db: DatabaseSync;
 
   /* 打开数据库并建表；默认使用内存库，重启时将未结束的任务改为暂停。 */
   constructor(path = ':memory:') {
     this.db = new DatabaseSync(path);
+    this.archives = new ArchiveStore(this.db);
     this.db.exec(`
       PRAGMA journal_mode=WAL;
       CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, data TEXT NOT NULL);

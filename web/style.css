@@ -27,6 +27,10 @@ textarea:focus{outline:2px solid #6d9f7c;outline-offset:2px}
   background: #f4f7ef;
 }
 .summary-panel p { margin: 7px 0 0; }
+.archive-heading { display: flex; align-items: center; justify-content: space-between; font-size: 14px; }
+#archiveTasks section { margin-top: 12px; border-top: 1px solid #dbe5d6; padding-top: 6px; }
+#archiveTasks progress { width: 100%; height: 8px; accent-color: #216548; margin: 8px 0; }
+#archiveTasks .actions { margin-top: 8px; }
 .summary-panel .summary-error { color: #8e5137; }
 .summary-panel ul { margin: 8px 0 0; padding-left: 20px; font-size: 13px; line-height: 1.7; }
 .summary-panel li + li { margin-top: 6px; }

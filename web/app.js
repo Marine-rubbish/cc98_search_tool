@@ -39,6 +39,7 @@ function guarded(fn) { return async event => { try { notice(null); await fn(even
 
 if (new URLSearchParams(location.search).get('mode') === 'employment') $('queryMode').value = 'employment';
 const queryEditor = new QueryEditor(api, guarded);
+let drawArchives;
 
 function startControls() {
   const employment = $('queryMode').value === 'employment';
@@ -233,6 +234,18 @@ async function drawJob() {
   }
   drawSummary();
   drawEmployment(job, result.answers);
+  if (result.archives) {
+    if (!drawArchives) {
+      const { archivePanel } = await import('./archive.js');
+      if (jobId !== id || sequence !== drawSequence) return;
+      drawArchives = archivePanel(api, guarded, refresh, () => token);
+    }
+    drawArchives(result, scannerBusy, summaryConnected);
+  } else {
+    $('archivePanel').hidden = false;
+    $('archiveStart').hidden = true;
+    $('archiveHint').textContent = '当前服务为旧版本，暂停搜索并重启本地服务后可采集全文。';
+  }
   $('jobState').textContent = labels[job.status] || job.status;
   $('jobState').classList.toggle('waiting', job.status === 'waiting_connection' || job.status === 'waiting_login');
   $('jobQuery').textContent = `「${job.options.keyword}」`;
@@ -255,6 +268,7 @@ async function drawJob() {
   if (job.research) $('progress').textContent = employmentProgress(job, activeStatuses.has(job.status));
   $('pause').hidden = !active; $('cancel').hidden = !active || !!job.research;
   $('resume').hidden = active || (!!job.research && job.status === 'finished_unverified');
+  $('resume').disabled = scannerBusy;
   const issues = [...job.issues.map(i => `${i.resource}：${i.message}`), ...job.failures.map(f => `主题 ${f.topicId}：${f.error}`)];
   $('failurePanel').hidden = !issues.length;
   $('failures').replaceChildren(...issues.map(text => { const li = document.createElement('li'); li.textContent = text; return li; }));
