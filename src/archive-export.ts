@@ -17,7 +17,7 @@ export async function exportArchive(path: string, id: string, format: string, re
     const metadata = { schemaVersion: 1, source: 'CC98', query: job.options.keyword, jobId: job.id, run: task.run,
       createdAt: task.createdAt, exportedAt: new Date().toISOString(), status: task.status,
       totalTopics: task.total, completedTopics: task.completed, failedTopics: task.failed,
-      totalPosts: task.posts, complete: task.status === 'completed' };
+      totalPosts: task.posts, reusedTopics: task.reused, complete: task.status === 'completed' };
     res.setHeader('Content-Disposition', `attachment; filename="cc98-full-${id}.${format}"`);
     res.setHeader('Content-Type', format === 'json' ? 'application/json; charset=utf-8' : 'application/x-ndjson; charset=utf-8');
     const source = chunks(db, id, job, metadata, format === 'jsonl');
@@ -39,8 +39,8 @@ function* buffers(parts: Iterable<string>) {
 
 function* chunks(db: DatabaseSync, id: string, job: Job, metadata: object, lines: boolean) {
   if (!lines) yield `{"metadata":${JSON.stringify(metadata)},"topics":[`;
-  const topics = db.prepare(`SELECT t.*, json_extract(p.data,'$.createdAt') createdAt
-    FROM archive_topics t LEFT JOIN archive_posts p ON p.task=t.task AND p.topic=t.id AND p.floor=1
+  const topics = db.prepare(`SELECT t.*, coalesce(t.source_task,t.task) AS postTask, json_extract(p.data,'$.createdAt') createdAt
+    FROM archive_topics t LEFT JOIN archive_posts p ON p.task=coalesce(t.source_task,t.task) AND p.topic=t.id AND p.floor=1
     WHERE t.task=? ORDER BY t.id`);
   const posts = db.prepare('SELECT data FROM archive_posts WHERE task=? AND topic=? ORDER BY floor');
   let separator = '';
@@ -52,7 +52,7 @@ function* chunks(db: DatabaseSync, id: string, job: Job, metadata: object, lines
       createdAt: row.createdAt, lastPostTime: topic?.lastPostTime, crawlStatus: row.state, error: row.error };
     if (!lines) yield separator + JSON.stringify(header).slice(0, -1) + ',"posts":[';
     let comma = '';
-    for (const post of posts.iterate(id, topicId)) {
+    for (const post of posts.iterate(String(row.postTask), topicId)) {
       if (lines) {
         const { url, createdAt, ...fields } = header;
         yield JSON.stringify({ ...fields, topicUrl: url, topicCreatedAt: createdAt, ...JSON.parse(String(post.data)) }) + '\n';

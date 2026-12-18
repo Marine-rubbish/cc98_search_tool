@@ -51,11 +51,14 @@ export function archivePanel(api, guarded, refresh, getToken) {
     start.dataset.run = job.run;
     start.hidden = !total || archives.some(task => task.run === job.run);
     start.disabled = busy || !connected || job.desiredRunning;
-    $('archiveHint').textContent = start.hidden ? 'JSON 按主题保留上下文，JSONL 每行一个楼层。'
-      : job.desiredRunning ? '暂停搜索后，可采集当前命中主题的主楼和全部回复。'
-      : !connected ? '连接原账号后可采集全文。已保存的内容可离线导出。'
-      : `将重新读取本轮 ${total} 个主题的主楼和全部回复，仅保存在本机。`;
-    const key = JSON.stringify([archives, busy, connected]);
+    const blocked = !connected ? '请在 Chrome 中登录原账号并连接扩展，已保存的内容可离线导出。'
+      : job.desiredRunning ? '请先暂停搜索，再采集全文。'
+      : busy ? '请先暂停正在运行的搜索或采集任务。' : '';
+    const canContinue = archives.some(task => ['paused', 'cancelled', 'partial'].includes(task.status));
+    $('archiveHint').textContent = blocked && (!start.hidden || canContinue) ? blocked
+      : start.hidden ? 'JSON 按主题保留上下文，JSONL 每行一个楼层。'
+      : `共 ${total} 个主题。优先复用本任务前几轮已采完的全文，补采新增或有变化的主题。`;
+    const key = JSON.stringify([archives, blocked]);
     if (lastKey === key) return;
     lastKey = key;
     tasks.replaceChildren(...archives.map(task => {
@@ -63,6 +66,7 @@ export function archivePanel(api, guarded, refresh, getToken) {
       const summary = document.createElement('p');
       summary.className = 'muted';
       summary.textContent = `第 ${task.run} 轮 · ${labels[task.status]} · 完成 ${task.completed} / ${task.total} 个主题 · 已保存 ${task.posts} 层`
+        + (task.reused ? ` · 其中复用 ${task.reused} 个主题` : '')
         + (task.failed ? ` · ${task.failed} 个失败，详见 JSON` : '') + (task.message ? ' · ' + task.message : '');
       const bar = document.createElement('progress');
       bar.max = task.total;
@@ -82,8 +86,8 @@ export function archivePanel(api, guarded, refresh, getToken) {
       }
       if (task.status === 'running') add('pause', '暂停采集');
       if (task.status === 'running' || task.status === 'paused') add('cancel', '取消采集');
-      if (['paused', 'cancelled'].includes(task.status)) add('resume', '继续采集', busy || !connected);
-      if (task.status === 'partial') add('retry', '重试失败主题', busy || !connected);
+      if (['paused', 'cancelled'].includes(task.status)) add('resume', '继续采集', !!blocked);
+      if (task.status === 'partial') add('retry', '重试失败主题', !!blocked);
       add('json', '导出全文 JSON');
       add('jsonl', '导出 JSONL', !task.posts);
       section.append(summary, bar, actions);

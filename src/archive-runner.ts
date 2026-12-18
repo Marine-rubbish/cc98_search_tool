@@ -42,8 +42,7 @@ export class ArchiveRunner {
     this.ready(job);
     if (retry ? !task.failed : !['paused', 'cancelled'].includes(task.status))
       throw new ScanError('INPUT', '当前采集状态不支持此操作');
-    if (retry) this.data.retry(id);
-    this.data.setState(id, 'running');
+    this.data.prepareResume(id, retry);
     return this.launch(id, job);
   }
 
@@ -122,6 +121,8 @@ export class ArchiveRunner {
       const topic = await site.topic(entry.id);
       if (!job.boards.some(board => board.id === topic.boardId))
         throw new ScanError('OUT_OF_SCOPE', '主题已移出所选版面');
+      // 本轮目录可能比上轮归档更早，详情与已存版本相同时无需重读楼层。
+      if (job.run > 1 && this.data.reuse(id, topic)) return;
       if (!baseline || !sameTopic(baseline, topic)) {
         this.data.reset(id, topic);
         offset = 0;

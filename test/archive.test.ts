@@ -33,8 +33,8 @@ async function setup(t: test.TestContext, employment = false) {
     return fetch(app.origin + '/api/' + path, { method: data ? 'POST' : 'GET',
       headers: { Authorization: 'Bearer ' + app.token }, body: data && JSON.stringify(data) });
   }
-  async function start() {
-    const response = await request('jobs/' + job.id + '/archive', { run: 1 });
+  async function start(run = 1) {
+    const response = await request('jobs/' + job.id + '/archive', { run });
     assert.equal(response.status, 202);
     return (await response.json()).id as string;
   }
@@ -46,8 +46,47 @@ async function setup(t: test.TestContext, employment = false) {
     }
     assert.fail(JSON.stringify(app.store.archives.status(id)));
   }
-  return { forum, request, start, until, job, restart: async () => { await app.close(); app = await open(); } };
+  return { forum, request, start, until, job, get store() { return app.store; },
+    restart: async () => { await app.close(); app = await open(); } };
 }
+
+test('续搜仅采新增和变化主题，跨轮导出包含复用全文且旧轮次保持原样', async t => {
+  const ctx = await setup(t, true);
+  const { job, start, until, forum, request } = ctx;
+  const first = await start();
+  await until(first, 'completed');
+  function nextRun(topicId: number) {
+    const next = ctx.store.resume(ctx.store.get(job.id));
+    const topic = forum.topics.get(topicId)!;
+    ctx.store.add(next, topic);
+    ctx.store.finishTopic(next, topic, 'pending', {
+      topicId, boardId: 235, boardName: '求职广场', title: topic.title, snippet: '片段', kind: 'post', url: '', relevance: 42,
+    });
+    next.status = 'paused';
+    next.desiredRunning = false;
+    ctx.store.save(next);
+  }
+  nextRun(2);
+  forum.calls.length = 0;
+  const second = await start(2);
+  const status = await until(second, 'completed');
+  assert.equal(status.reused, 1);
+  assert.equal(status.posts, 113);
+  assert.ok(forum.calls.every(r => 'id' in r && r.id === 2));
+  await ctx.restart();
+  const exported = await (await request('archives/' + second + '/export')).json();
+  assert.equal(exported.metadata.reusedTopics, 1);
+  assert.equal(exported.topics[0].posts.length, 101);
+  forum.topics.get(2)!.replyCount++;
+  nextRun(2);
+  forum.calls.length = 0;
+  const third = await start(3);
+  assert.equal((await until(third, 'completed')).posts, 114);
+  assert.ok(forum.calls.every(r => 'id' in r && r.id === 2));
+  const lines = await (await request('archives/' + third + '/export?format=jsonl')).text();
+  assert.equal(lines.trim().split('\n').length, 114);
+  assert.equal((await (await request('archives/' + second + '/export')).json()).topics[1].posts.length, 12);
+});
 
 test('全文导出 101 层，保留原文和纯文本，匿名楼层不写作者，JSONL 每行一层', async t => {
   const { forum, request, start, until, job } = await setup(t);
