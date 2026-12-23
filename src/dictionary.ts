@@ -12,6 +12,7 @@ export const dictionary: readonly { facet: SearchQuery['groups'][number]['facet'
   { facet: 'company', keyword: '百度', aliases: ['Baidu'] },
   { facet: 'company', keyword: '美团', aliases: ['Meituan'] },
   { facet: 'company', keyword: '微软', aliases: ['Microsoft'] },
+  { facet: 'company', keyword: '苹果', aliases: ['Apple', '苹果公司'] },
   { facet: 'location', keyword: '杭州', aliases: ['Hangzhou'] },
   { facet: 'location', keyword: '北京', aliases: ['Beijing'] },
   { facet: 'location', keyword: '上海', aliases: ['Shanghai'] },

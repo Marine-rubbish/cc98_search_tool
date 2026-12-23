@@ -97,7 +97,7 @@ export class SummaryRunner {
   private active?: { report: SummaryReport; abort: AbortController; done: Promise<void> };
   private closing = false;
 
-  constructor(private store: Store, private summarizer: ReturnType<typeof createSummarizer>) {}
+  constructor(private store: Store, private summarizer: Omit<ReturnType<typeof createSummarizer>, 'review'>) {}
 
   status(jobId: string, run: number) {
     const report = this.store.summaryReport(jobId, run);

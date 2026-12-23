@@ -45,6 +45,7 @@ export interface DirectoryPage { boardId: number; from: number; size: number }
 /* 主题摘要；replyCount 不含主楼，boardId 在读取主题详情后必须有效。 */
 export interface Topic {
   id: number; title: string; boardId?: number; replyCount: number; lastPostTime?: string;
+  createdAt?: string;
   directoryPage?: DirectoryPage;
   employmentPage?: EmploymentProgress;
 }
@@ -78,8 +79,20 @@ export interface CommunityAlias {
   source: string;
   url?: string;
 }
+export interface ModelSetting {
+  model: 'deepseek-flash' | 'deepseek-v4-pro';
+  thinking: 'enabled' | 'disabled' | 'auto';
+}
+export type EmploymentModels = Record<'plan' | 'review' | 'answer', ModelSetting>;
+export const defaultModels: EmploymentModels = {
+  plan: { model: 'deepseek-flash', thinking: 'enabled' },
+  review: { model: 'deepseek-flash', thinking: 'disabled' },
+  answer: { model: 'deepseek-v4-pro', thinking: 'auto' },
+};
+
 export interface SearchOptions {
   mode?: 'employment';
+  models?: EmploymentModels;
   keyword: string; query?: SearchQuery; boardIds: number[]; concurrency: number; requestsPerSecond: number; caseSensitive: boolean;
   includeCommunityAliases?: true;
   communityAliases?: CommunityAlias[];
@@ -153,6 +166,21 @@ export function errorInfo(error: unknown): { code: string; message: string; paus
   return { code: 'ERROR', message: error instanceof Error ? error.message : String(error), pause: false };
 }
 
+function parseModels(input: unknown): EmploymentModels {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new ScanError('INPUT', '问答模型设置无效');
+  const settings = input as Record<string, unknown>;
+  function stage(name: keyof EmploymentModels): ModelSetting {
+    const value = settings[name];
+    if (value === undefined) return defaultModels[name];
+    const { model, thinking } = (value ?? {}) as Partial<ModelSetting>;
+    if (model !== 'deepseek-flash' && model !== 'deepseek-v4-pro') throw new ScanError('INPUT', '请选择 Flash 或 Pro');
+    if (thinking !== 'enabled' && thinking !== 'disabled' && !(name === 'answer' && thinking === 'auto'))
+      throw new ScanError('INPUT', '思考模式设置无效');
+    return { model, thinking };
+  }
+  return { plan: stage('plan'), review: stage('review'), answer: stage('answer') };
+}
+
 /* 校验外部搜索参数，补上默认值并去重版面 ID；不合法时抛出 INPUT。 */
 export function parseOptions(input: unknown): SearchOptions {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new ScanError('INPUT', '请输入搜索参数');
@@ -179,6 +207,7 @@ export function parseOptions(input: unknown): SearchOptions {
   if (v.caseSensitive !== undefined && typeof v.caseSensitive !== 'boolean') throw new ScanError('INPUT', '大小写选项必须是布尔值');
   if (v.includeCommunityAliases !== undefined && typeof v.includeCommunityAliases !== 'boolean')
     throw new ScanError('INPUT', '社区别称选项必须是布尔值');
-  return { keyword, ...(employment && { mode: 'employment' }), ...(query ? { query } : {}), boardIds: [...new Set(boardIds)], concurrency, requestsPerSecond,
+  return { keyword, ...(employment && { mode: 'employment', models: parseModels(v.models === undefined ? {} : v.models) }),
+    ...(query ? { query } : {}), boardIds: [...new Set(boardIds)], concurrency, requestsPerSecond,
     caseSensitive: !employment && v.caseSensitive === true, ...(!employment && v.includeCommunityAliases === true ? { includeCommunityAliases: true } : {}) };
 }

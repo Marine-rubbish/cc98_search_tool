@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { Bridge, sameSecret } from './bridge.js';
 import { Store } from './store.js';
 import { Scanner } from './scanner.js';
-import { parseOptions, errorInfo, ScanError } from './types.js';
+import { defaultModels, parseOptions, errorInfo, ScanError } from './types.js';
 import { suggestQuery } from './dictionary.js';
 import { createEmploymentPlanner, createSummarizer, summaryBatchSize, type SummaryOptions } from './summarizer.js';
 import { SummaryRunner } from './summary-runner.js';
@@ -133,6 +133,7 @@ export async function startServer(options: {
             busy: scanner.busy(),
             collecting: archives.busy(),
             defaultConcurrency: 20,
+            defaultModels,
             summaryEnabled: summarizer.enabled,
             summaryBatchSize,
           });

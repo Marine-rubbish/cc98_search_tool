@@ -19,7 +19,12 @@
         <fieldset id="employmentPanel" hidden disabled>
           <label for="question" class="label">你的就业问题</label>
           <textarea id="question" rows="3" maxlength="500" required placeholder="例如：福建省事业编定级 11 级是否正常？"></textarea>
-          <p class="muted">DeepSeek 会根据问题生成检索词，并用所选版面的楼层片段回答。模型调用按用量计费。</p>
+          <div id="modelSettings" hidden>
+            <div class="model-heading"><strong>模型与思考</strong><button type="button" id="resetModels" class="text-button">恢复默认</button></div>
+            <div id="modelGrid"><span>阶段</span><span>模型</span><span>思考</span></div>
+            <p class="muted" id="modelHint" aria-live="polite"></p>
+          </div>
+          <p class="muted">DeepSeek 按用量计费，每轮最多审核 48 条楼层片段。</p>
           <p id="employmentKeyHint" class="query-warning" hidden>请在数据目录的 deepseek-key 文件中填入 DeepSeek API Key，然后重启本地服务。</p>
         </fieldset>
         <div id="keywordPanel"><label for="keyword" class="muted">关键词（按完整文字匹配）</label><input id="keyword" class="keyword" placeholder="例如：面试" maxlength="200" required></div>
@@ -67,7 +72,9 @@
         </section>
         <section id="employmentResult" class="summary-panel employment-result" aria-label="就业问答" hidden>
           <h3>就业问答</h3>
+          <p id="taskModels" class="muted" hidden></p>
           <p id="planTerms" class="muted"></p>
+          <p id="researchScope" class="muted" hidden></p>
           <p id="nativeNote" class="muted" hidden></p>
           <p id="answerHint" class="muted" role="status"></p>
           <button type="button" id="answerAction" class="secondary" hidden>基于已有结果回答</button>

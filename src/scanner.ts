@@ -7,12 +7,12 @@ import { queryKey } from './query.js';
 import { sameTopic, TopicVerifier } from './topic-verifier.js';
 import { nextNativePage, readEmploymentPage, titlePriority, type EmploymentPlan } from './employment.js';
 import { errorInfo, ScanError } from './types.js';
-import type { Board, CommunityAlias, Job, Match, MatchEvidence, SearchOptions, Topic, Transport } from './types.js';
+import type { Board, CommunityAlias, Job, Match, MatchEvidence, ModelSetting, SearchOptions, Topic, Transport } from './types.js';
 
 interface TopicConclusion { match?: Match; aliases: CommunityAlias[] }
 interface EmploymentTools {
   enabled: boolean;
-  plan(question: string, signal: AbortSignal): Promise<EmploymentPlan>;
+  plan(question: string, signal: AbortSignal, setting?: ModelSetting): Promise<EmploymentPlan>;
   answer(job: Job): void;
 }
 
@@ -255,7 +255,7 @@ export class Scanner {
     if (job.research && !job.research.plan) {
       try {
         if (!this.employment?.enabled) throw new ScanError('SUMMARY_DISABLED', '请配置 DeepSeek API Key 后继续搜索');
-        const plan = await this.employment.plan(job.options.keyword, signal);
+        const plan = await this.employment.plan(job.options.keyword, signal, job.options.models?.plan);
         signal.throwIfAborted();
         job.research.plan = plan;
         persist();

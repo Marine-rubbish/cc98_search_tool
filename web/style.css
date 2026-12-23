@@ -5,6 +5,12 @@
 textarea{font:inherit;width:100%;resize:vertical;border:1px solid #dce4db;border-radius:7px;padding:10px;background:#fffefc;color:#234132}
 textarea:focus{outline:2px solid #6d9f7c;outline-offset:2px}
 #employmentPanel { border: 0; padding: 0; margin: 16px 0 0; min-width: 0; }
+#modelSettings { margin-top: 14px; border-block: 1px solid #e2e9de; padding: 12px 0; }
+.model-heading { display: flex; align-items: center; justify-content: space-between; font-size: 13px; }
+#modelGrid { display: grid; grid-template-columns: auto minmax(0, 1.15fr) minmax(0, 1fr); gap: 7px 9px; align-items: center; margin-top: 10px; font-size: 12px; }
+#modelGrid > span:nth-child(-n+3) { color: #6f816f; }
+#modelGrid select { min-width: 0; padding: 7px 6px; font-size: 13px; }
+#modelHint { margin: 8px 0 0; }
 .employment-result h3 { margin: 0; font-size: 16px; }
 .employment-result #answerAction, .employment-result details { margin-top: 10px; }
 .employment-result #answers section { margin-top: 12px; border-top: 1px solid #dce6d6; padding-top: 5px; }

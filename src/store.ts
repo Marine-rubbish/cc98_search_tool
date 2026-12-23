@@ -37,6 +37,9 @@ export class Store {
       );
       CREATE TABLE IF NOT EXISTS summary_reports (job TEXT, run INTEGER, data TEXT NOT NULL, PRIMARY KEY(job, run));
       CREATE TABLE IF NOT EXISTS employment_answers (job TEXT, run INTEGER, data TEXT NOT NULL, PRIMARY KEY(job, run));
+      CREATE TABLE IF NOT EXISTS employment_reviews (
+        job TEXT, fingerprint TEXT, data TEXT NOT NULL, PRIMARY KEY(job, fingerprint)
+      );
       CREATE TABLE IF NOT EXISTS summary_steps (
         job TEXT, run INTEGER, step TEXT, data TEXT NOT NULL, PRIMARY KEY(job, run, step)
       );
@@ -247,6 +250,15 @@ export class Store {
   employmentAnswers(jobId: string): EmploymentAnswer[] {
     return this.db.prepare('SELECT data FROM employment_answers WHERE job=? ORDER BY run DESC').all(jobId)
       .map(row => JSON.parse(String(row.data)));
+  }
+
+  employmentReview(job: string, fingerprint: string) {
+    const row = this.db.prepare('SELECT data FROM employment_reviews WHERE job=? AND fingerprint=?').get(job, fingerprint);
+    return row ? String(row.data) : undefined;
+  }
+
+  saveEmploymentReview(job: string, fingerprint: string, data: string) {
+    this.db.prepare('INSERT OR REPLACE INTO employment_reviews VALUES(?,?,?)').run(job, fingerprint, data);
   }
 
   saveEmploymentAnswer(jobId: string, answer: EmploymentAnswer) {

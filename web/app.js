@@ -1,5 +1,5 @@
 import { QueryEditor } from './query-editor.js';
-import { drawEmployment, employmentProgress } from './employment.js';
+import { drawEmployment, employmentProgress, setupModels, selectedModels } from './employment.js';
 
 /* 按元素 ID 获取页面控件。 */
 const $ = id => document.getElementById(id);
@@ -287,11 +287,14 @@ async function drawJob() {
   const panel = $('candidatePanel');
   if (panel.dataset.job !== reportKey) { panel.open = false; panel.dataset.job = reportKey; }
   panel.hidden = !candidateTotal;
-  $('candidateHeading').textContent = '社区别称候选 · ' + candidateTotal + ' 条';
+  $('candidateHeading').textContent = (job.research ? '补充候选（主体匹配，其他条件待核实）' : '社区别称候选') + ' · ' + candidateTotal + ' 条';
   $('candidateCoverage').textContent = '显示 ' + candidates.length + ' / ' + candidateTotal + ' 条候选';
   $('results').replaceChildren(...result.results.map(renderSearchHit));
   $('candidates').replaceChildren(...candidates.map(renderSearchHit));
-  $('noResults').textContent = result.total ? '显示 ' + result.results.length + ' / ' + result.total + ' 条已确认结果' :
+  $('noResults').textContent = job.research ? (result.total
+    ? '显示 ' + result.results.length + ' / ' + result.total + (job.research.plan?.grouped ? ' 条高相关结果，回答仅引用审核通过的材料。' : ' 条结果')
+    : '暂未找到高相关结果。' + (candidateTotal ? '可展开补充候选查看线索。' : '')) :
+    result.total ? '显示 ' + result.results.length + ' / ' + result.total + ' 条已确认结果' :
     active ? '暂未发现已确认的匹配，任务仍在运行。' : '当前没有已确认的命中；请结合覆盖说明和读取问题判断。';
   $('more').hidden = (result.results.length >= result.total && candidates.length >= candidateTotal) || shown >= 1000;
   if (Math.max(result.total, candidateTotal) > 1000) $('noResults').textContent += '。完整结果请导出 JSON。';
@@ -353,6 +356,7 @@ function renderSearchHit(hit) {
 /* 刷新连接状态和任务列表，并在首次连上 Chrome 时自动加载版面。 */
 async function refresh() {
   const doctor = await api('doctor');
+  if (doctor.defaultModels) setupModels(doctor.defaultModels);
   summaryEnabled = doctor.summaryEnabled;
   summaryBatchSize = doctor.summaryBatchSize ?? summaryBatchSize;
   summaryConnected = doctor.connected;
@@ -385,6 +389,7 @@ $('searchForm').addEventListener('submit', guarded(async event => {
   startControls();
   try {
     const payload = queryEditor.payload();
+    if (payload.mode === 'employment') payload.models = selectedModels();
     const job = await api('jobs', { ...payload, boardIds: [...selected],
       concurrency: Number($('concurrency').value), requestsPerSecond: Number($('rate').value),
       ...(!payload.mode && { caseSensitive: $('caseSensitive').checked, includeCommunityAliases: $('communityAliases').checked }) });

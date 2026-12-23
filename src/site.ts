@@ -38,6 +38,7 @@ export function parseBoard(v: unknown, groupName?: string): Board {
 export function parseTopic(v: unknown): Topic {
   const t = object(v);
   return { id: integer(t.id, 1), title: text(t.title), replyCount: integer(t.replyCount),
+    ...(typeof t.createTime === 'string' && { createdAt: t.createTime }),
     boardId: t.boardId === undefined ? undefined : integer(t.boardId, 1),
     lastPostTime: typeof t.lastPostTime === 'string' ? t.lastPostTime : undefined };
 }

@@ -9,3 +9,4 @@ test-artifacts/
 .env.*
 cc98-*.json
 cc98-*.jsonl
+docs/ai/*

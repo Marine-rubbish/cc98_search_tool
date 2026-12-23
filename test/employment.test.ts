@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { startServer } from '../src/server.js';
-import { nextNativePage, parseEmploymentPlan } from '../src/employment.js';
+import { nextNativePage, parseEmploymentPlan, readEmploymentPage } from '../src/employment.js';
+import { researchScope, supportsCohort } from '../src/research-constraints.js';
+import { candidates } from '../src/evidence-reviewer.js';
 import { Site } from '../src/site.js';
 import { Store } from '../src/store.js';
 import { createEmploymentPlanner } from '../src/summarizer.js';
@@ -17,6 +19,53 @@ const plan = parseEmploymentPlan({ facets: [
   { role: 'detail', terms: ['11级', '11 级', '十一级', '定级'] },
 ], searches: ['福建 事业编', '事业单位 定级'] });
 const options = { mode: 'employment', question, boardIds: [235], concurrency: 1, requestsPerSecond: 50 };
+
+test('问答保留明确分组、实际工作地、届次和用户指定的时间边界', () => {
+  const scope = researchScope('只看北京的就业情况，27届按后端和算法分组，不看2025年之前的帖子', {});
+  assert.deepEqual(scope.groups, ['后端', '算法']);
+  assert.ok(scope.requirements.includes('实际工作地点在北京'));
+  assert.equal(scope.cohort, 2027);
+  assert.equal(scope.from, '2025-01-01');
+  assert.equal(researchScope('27届校招', {}).from, '2025-01-01');
+  assert.equal(researchScope('27届校招，时间不限', { from: '2026-01-01' }).from, undefined);
+  assert.equal(researchScope('26届和27届对比', {}).cohort, undefined);
+  assert.equal(supportsCohort('27届校招', '26届年包30万', '年包30万', 2027), false);
+  assert.equal(supportsCohort('薪资', '北京27K', '北京27K', 2027), false);
+  assert.equal(supportsCohort('27届校招', '北京27K', '北京27K', 2027), true);
+});
+
+test('目录能排除旧帖时不读正文，旧帖被顶起时只检查第一页', async () => {
+  const store = new Store(), fixture = forum();
+  try {
+    const job = store.create(parseOptions(options), fixture.identity!, [fixture.boardList[0]!]);
+    job.research!.plan = { ...plan, scope: researchScope('27届校招', {}) };
+    const site = new Site(async resource => (await fixture.read(resource)).data);
+    const signal = new AbortController().signal;
+    const topic = fixture.topics.get(1)!;
+    store.add(job, topic);
+    await readEmploymentPage(job, { ...topic, lastPostTime: '2024-12-31' }, site, store, signal);
+    assert.equal(fixture.calls.length, 0);
+    fixture.failure = r => r.kind === 'posts' ? { status: 200, data: [
+      { id: 3, floor: 1, content: '福建事业编', time: '2024-12-31T15:59:59Z' },
+    ] } : undefined;
+    const bumped = fixture.topics.get(900)!;
+    store.add(job, bumped);
+    await readEmploymentPage(job, bumped, site, store, signal);
+    assert.equal(store.counts(job).out_of_scope, 2);
+    assert.equal(fixture.calls.length, 2);
+  } finally { store.close(); }
+});
+
+test('分类送审保留排名靠后的乡镇证据', () => {
+  const scope = researchScope('浙江各级公务员情况', {});
+  assert.equal(scope.groups.length, 4);
+  const rows = Array.from({ length: 100 }, (_, i) => ({
+    id: i + 1, topicId: i + 1, title: '公务员', text: i === 99 ? '乡镇街道' : '省直', board: '求职', floor: 1, url: '',
+  }));
+  const batch = candidates(rows, scope);
+  assert.equal(batch.length, 48);
+  assert.equal(batch[1]?.topicId, 100);
+});
 
 async function directory() {
   await mkdir('test-artifacts', { recursive: true });
@@ -55,10 +104,12 @@ function model(expectedQuestion = question, generatedPlan: unknown = plan) {
   const request: typeof fetch = async (_url, init) => {
     const input = JSON.parse(String(init?.body)).messages[1].content.split('\n\n')[0];
     assert.ok(input.length <= 8000);
-    const { question: asked, evidence } = JSON.parse(input);
+    const { question: asked, evidence, candidates } = JSON.parse(input);
     assert.equal(asked, expectedQuestion);
     let content;
-    if (!evidence) { plans++; content = generatedPlan; }
+    if (candidates) {
+      content = { results: candidates.map((row: { id: number; text: string }) => ({ id: row.id, accepted: true, quote: row.text })) };
+    } else if (!evidence) { plans++; content = generatedPlan; }
     else {
       answers++;
       const fact = evidence.find((row: { text: string }) => row.text.includes('自己的情况')) ?? evidence[0];
@@ -74,6 +125,176 @@ function client(app: Awaited<ReturnType<typeof startServer>>) {
   return (path: string, data?: unknown) => fetch(app.origin + '/api/' + path, { method: data === undefined ? 'GET' : 'POST',
     headers: { Authorization: `Bearer ${app.token}`, 'Content-Type': 'application/json' }, body: data === undefined ? undefined : JSON.stringify(data) });
 }
+
+test('苹果面试拆分混合主体，板规和无关面经不入选，孤立主体只进补充候选', async () => {
+  const asked = '苹果面试';
+  const generated = { facets: [
+    { role: 'subject', terms: ['苹果', 'Apple', '面试经验', '面经'] },
+    { role: 'detail', terms: ['面试流程', '技术面', 'HR面', '笔试'] },
+  ], searches: ['苹果 面试', 'Apple 面经'] };
+  const fixture = forum(), store = new Store();
+  const site = new Site(async resource => (await fixture.read(resource)).data);
+  try {
+    const job = store.create(parseOptions({ ...options, question: asked }), fixture.identity!, [fixture.boardList[0]!]);
+    const parsed = parseEmploymentPlan(generated, asked);
+    job.research!.plan = parsed;
+    assert.deepEqual(parsed.facets[0]?.terms, ['苹果', 'Apple', '苹果公司']);
+    assert.ok(parsed.facets[1]?.terms.includes('面试'));
+    const rows = [
+      ['求职广场板规', '苹果公司的面试经验和笔试'],
+      ['腾讯面经', '面试经验和笔试'],
+      ['秋招交流', '苹果今年招人不多', '腾讯面试主要问算法'],
+      ['Apple 校招', '昨天刚过二面'],
+      ['苹果面试', '主要问了操作系统和网络', '腾讯面试主要问算法'],
+      ['秋招汇总', '苹果校招' + '。'.repeat(500) + '腾讯面经'],
+      ['聊秋招', '今天去 apple 面试了'],
+      ['秋招总结', '苹果今年没招人。腾讯面试问了很多算法。'],
+      ['Apple 校招', '刚过笔试'],
+    ];
+    for (const [i, row] of rows.entries()) {
+      const id = i + 10;
+      const topic = { id, boardId: 235, title: row[0]!, replyCount: row.length - 2, lastPostTime: '2026-01-01' };
+      fixture.topics.set(id, topic);
+      row.slice(1).forEach((content, idx) => fixture.content.set(id + ':' + (idx + 1), content));
+      store.add(job, topic);
+      await readEmploymentPage(job, topic, site, store, new AbortController().signal);
+    }
+    assert.equal(fixture.calls.some(r => r.kind === 'posts' && r.id === 10), false);
+    const main = store.results(job);
+    assert.deepEqual(main.map(m => m.topicId).sort(), [13, 14, 16]);
+    assert.deepEqual(main.find(m => m.topicId === 14)?.floors?.map(f => f.floor), [1]);
+    assert.deepEqual(store.candidates(job).map(m => m.topicId).sort(), [12, 15, 17, 18]);
+    assert.equal(store.employmentMatchCount(job), 3);
+  } finally { store.close(); }
+});
+
+test('公司对比允许任一公司，明确同时拿到 offer 才要求两个公司分组', () => {
+  const input = { facets: [{ role: 'subject', terms: ['腾讯', '字节'] }, { role: 'detail', terms: ['offer'] }] };
+  const subjects = (q: string) => parseEmploymentPlan(input, q).facets.filter(f => f.role === 'subject');
+  assert.equal(subjects('腾讯和字节的offer对比').length, 1);
+  assert.equal(subjects('同时拿到腾讯和字节的offer怎么选').length, 2);
+});
+
+test('补充候选单独导出，主结果不足一批时才送审，未通过审核不生成结论', async () => {
+  const dir = await directory(), fixture = forum();
+  const reviewed: number[] = [];
+  const request: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    const { candidates } = JSON.parse(body.messages[1].content.split('\n\n')[0]);
+    reviewed.push(candidates.length);
+    const results = candidates.map(({ id }: { id: number }) => ({ id, accepted: false }));
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ results }) } }] });
+  };
+  const app = await startServer({ dataDir: dir, port: 0, transport: fixture, summary: { apiKey: 'fixture', fetch: request } });
+  try {
+    for (const count of [0, 12]) {
+      const job = app.store.create(parseOptions({ ...options, question: '苹果面试' }), fixture.identity!, [fixture.boardList[0]!]);
+      job.research!.plan = parseEmploymentPlan({}, '苹果面试');
+      for (let id = 1; id <= count + 1; id++) {
+        const title = id === 1 ? '苹果秋招' : '苹果面试';
+        const topic = { id, boardId: 235, title, replyCount: 0 };
+        app.store.add(job, topic);
+        app.store.finishTopic(job, topic, id === 1 ? 'candidate' : 'matched', {
+          topicId: id, title, boardId: 235, boardName: '求职', kind: 'post', url: '', snippet: title,
+          ...(id === 1 ? { candidate: true as const, candidatePriority: 10 } : { relevance: 20 }),
+          floors: [{ snippet: title, postId: id, floor: 1, score: 10 }],
+        });
+      }
+      job.status = 'paused';
+      job.desiredRunning = false;
+      app.store.save(job);
+      const api = client(app), path = 'jobs/' + job.id;
+      const data = await (await api(path + '/export')).json();
+      assert.equal(data.total, count);
+      assert.equal(data.candidateTotal, 1);
+      assert.equal(data.candidates[0].topicId, 1);
+      await api(path + '/answer', { run: job.run });
+      await until(() => app.store.employmentAnswers(job.id)[0]?.status === 'ready');
+      assert.deepEqual(app.store.employmentAnswers(job.id)[0]?.findings?.items, []);
+    }
+    assert.deepEqual(reviewed, [1, 12]);
+  } finally { await app.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('问答只允许指定模型，只有回答阶段支持自动思考', () => {
+  assert.equal(parseOptions(options).models?.answer.thinking, 'auto');
+  assert.throws(() => parseOptions({ ...options, models: { plan: { model: 'other', thinking: 'enabled' } } }), /Flash/);
+  assert.throws(() => parseOptions({ ...options, models: { review: { model: 'deepseek-flash', thinking: 'auto' } } }), /思考/);
+});
+
+test('新问答保存模型设置并分别用于规划、审核和回答', async () => {
+  const models = {
+    plan: { model: 'deepseek-v4-pro', thinking: 'disabled' },
+    review: { model: 'deepseek-v4-pro', thinking: 'enabled' },
+    answer: { model: 'deepseek-flash', thinking: 'enabled' },
+  };
+  const dir = await directory(), llm = model();
+  const calls: string[] = [];
+  const request: typeof fetch = async (url, init) => {
+    const body = JSON.parse(String(init?.body));
+    calls.push(body.model + '/' + body.thinking.type);
+    return llm.summary.fetch(url, init);
+  };
+  const app = await startServer({ dataDir: dir, port: 0, transport: forum(), summary: { apiKey: 'fixture', fetch: request } });
+  try {
+    const response = await client(app)('jobs', { ...options, models });
+    assert.equal(response.status, 201);
+    const job: Job = await response.json();
+    assert.deepEqual(job.options.models, models);
+    await until(() => app.store.employmentAnswers(job.id)[0]?.status === 'ready');
+    assert.equal(app.store.employmentAnswers(job.id)[0]?.thinking, true);
+    assert.deepEqual(calls, ['deepseek-v4-pro/disabled', 'deepseek-v4-pro/enabled', 'deepseek-flash/enabled']);
+  } finally { await app.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('分批审核后仅向 Pro 提交合格原文，跨组结论被丢弃，续搜复用审核', async () => {
+  const dir = await directory(), fixture = forum();
+  const asked = '北京27届校招薪资，按后端和算法分组';
+  const texts = ['北京27届后端月薪28K', '26届北京后端月薪25K', '北京人，27届算法工作地杭州', '北京27届算法月薪31K'];
+  const calls: string[] = [];
+  const request: typeof fetch = async (_url, init) => {
+    const body = JSON.parse(String(init?.body));
+    calls.push(body.model + '/' + body.thinking.type);
+    const input = JSON.parse(body.messages[1].content.split('\n\n')[0]);
+    let output;
+    if (input.candidates) {
+      output = { results: texts.map((quote, i) => ({
+        id: i + 1, quote, accepted: i !== 2, group: i < 2 ? '后端' : '算法',
+      })) };
+    } else {
+      assert.deepEqual(input.evidence.map((e: { text: string }) => e.text), [texts[0], texts[3]]);
+      output = { items: [
+        { text: '后端月薪28K', sourceIds: [1] }, { text: '算法月薪31K', sourceIds: [2] },
+        { text: '合并统计', sourceIds: [1, 2] }, { text: '26届薪资', sourceIds: [1] },
+      ], insufficientEvidence: false };
+    }
+    return Response.json({ choices: [{ message: { content: JSON.stringify(output) } }] });
+  };
+  const app = await startServer({ dataDir: dir, port: 0, transport: fixture, summary: { apiKey: 'fixture', fetch: request } });
+  try {
+    const job = app.store.create(parseOptions({ ...options, question: asked }), fixture.identity!, [fixture.boardList[0]!]);
+    job.research!.plan = parseEmploymentPlan({ ...plan, scope: { requirements: ['实际工作地点在北京'] } }, asked);
+    const topic = fixture.topics.get(1)!;
+    app.store.add(job, topic);
+    app.store.finishTopic(job, topic, 'matched', {
+      topicId: topic.id, title: topic.title, boardId: 235, boardName: '求职', kind: 'post', url: '', snippet: '', relevance: 10,
+      floors: texts.map((snippet, i) => ({ snippet, postId: i + 1, floor: i + 1, score: 10 })),
+    });
+    for (const run of [1, 2]) {
+      if (run === 2) app.store.resume(job);
+      job.status = 'paused';
+      job.desiredRunning = false;
+      app.store.save(job);
+      await client(app)('jobs/' + job.id + '/answer', { run });
+      await until(() => app.store.employmentAnswers(job.id).find(a => a.run === run)?.status === 'ready');
+      const answer = app.store.employmentAnswers(job.id)[0]!;
+      assert.equal(answer.review?.cached, run === 1 ? 0 : 4);
+      assert.deepEqual(answer.findings?.items.map(item => item.heading), ['后端', '算法']);
+      assert.equal(answer.findings?.insufficientEvidence, true);
+    }
+    assert.deepEqual(calls, ['deepseek-flash/disabled', 'deepseek-v4-pro/enabled', 'deepseek-v4-pro/enabled']);
+  } finally { await app.close(); await rm(dir, { recursive: true, force: true }); }
+});
 
 test('按相关性先读候选，暂停后使用已核实楼层回答，重启继续并保留两份快照', async () => {
   const dir = await directory();
