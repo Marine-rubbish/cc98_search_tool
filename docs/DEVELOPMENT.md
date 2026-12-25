@@ -23,14 +23,21 @@ Node.js HTTP 服务 -> Scanner -> RequestPool -> WebSocket Bridge
                                   已登录的 CC98 标签页
 ```
 
-本地服务负责扫描调度、匹配、持久化、HTTP API 和 CLI。Chrome 扩展只负责在已登录标签页中执行受限的只读请求，不承担搜索逻辑。
+上图只画论坛扫描路径。CLI 和网页都调用同一本地 HTTP 服务。服务端负责匹配、持久化、采集和模型调用。Chrome 扩展在已登录标签页中执行受限的只读请求。
+
+当前服务只有一个活跃扫描位置，普通搜索和就业问答共用，扫描与全文采集互斥。浏览器多开、单任务请求并发、AI 审核并发是三个独立概念。跨任务排队、合并在途请求和共享扫描进度属于[多任务搜索架构规划](ARCHITECTURE.md#多任务搜索架构规划)。
 
 | 路径 | 职责 |
 | --- | --- |
 | `src/scanner.ts` | 目录发现、主题扫描、任务状态和恢复调度 |
 | `src/topic-verifier.ts` | 短帖按来源页批量核对、异常回退和未确认项释放 |
 | `src/site.ts` | CC98 资源读取与响应解析 |
-| `src/pool.ts` | 全局并发、请求频率、重试和退避 |
+| `src/pool.ts` | 每个池独立管理并发、请求频率、重试和退避。摘要回读与采集单独建池 |
+| `src/community-aliases.ts` | 公司别称快照、本地证据与可选公开查询 |
+| `src/employment.ts`、`src/research-constraints.ts` | 站内检索、目录补扫、语义分组和日期约束 |
+| `src/evidence-reviewer.ts`、`src/employment-answers.ts` | 选材、审核、缓存复用、分层回答和引用还原 |
+| `src/summarizer.ts`、`src/summary-runner.ts` | 模型调用、普通搜索摘要回读和批次状态 |
+| `src/archive-runner.ts`、`src/archive-store.ts`、`src/archive-export.ts` | 采集调度、跨轮复用和流式导出 |
 | `src/matcher.ts` | UBB、Markdown 和可见文本匹配 |
 | `src/query.ts`、`src/dictionary.ts` | 分组条件校验、可读表达式和本地领域词典建议 |
 | `src/store.ts` | SQLite 任务、轮次、游标、主题状态和结果 |
@@ -122,6 +129,7 @@ npm run --silent cli -- doctor
 npm run --silent cli -- boards
 
 npm run --silent cli -- search "字节" --preset employment --concurrency 20
+npm run --silent cli -- search "华为" --preset employment --community-aliases
 npm run --silent cli -- search "实习" --boards 235,459 --rate 10
 npm run --silent cli -- search "租房" --preset all
 npm run --silent cli -- search "Go" --boards 235 --case-sensitive
@@ -138,7 +146,7 @@ npm run --silent cli -- cancel JOB_ID
 npm run --silent cli -- history JOB_ID
 ```
 
-`results` 每页最多返回 `1000` 条。`export` 包含全部命中、任务范围、覆盖说明和问题项。一次只允许一个任务运行。
+上面的搜索命令是互相独立的示例，运行下一条前先暂停或结束当前搜索。`--preset employment` 只选择就业版面。AI 问答、全量摘要和全文采集请使用网页或下方 HTTP 接口。`results` 每页最多返回 `1000` 条。`export` 包含当前轮次全部命中、候选、任务范围、覆盖说明和问题项。全文导出使用采集 ID。
 
 `resume` 会创建新轮次，保留已有结论并重试未完成项；`--topics` 只重试指定主题。连接或登录短时中断后的自动恢复不会创建新轮次。
 
@@ -182,6 +190,16 @@ CLI 从 `<data-dir>/server.json` 读取本机地址和鉴权凭据。不要把�
 | `POST` | `/api/jobs/{id}/cancel` | 取消任务 |
 | `POST` | `/api/jobs/{id}/resume` | 恢复任务，可指定主题 |
 | `GET` | `/api/jobs/{id}/history` | 查询轮次历史 |
+| `GET / POST` | `/api/jobs/{id}/answer` | 查询各轮就业回答，或控制当前轮审核与回答 |
+| `GET / POST` | `/api/jobs/{id}/summarize` | 查询普通搜索的摘要状态或报告，或控制摘要任务 |
+| `POST` | `/api/jobs/{id}/archive` | 以当前轮命中创建采集任务，已有任务则返回原记录 |
+| `GET` | `/api/archives/{archiveId}` | 查询采集进度、失败数和复用数 |
+| `POST` | `/api/archives/{archiveId}/{action}` | 支持 `pause`、`cancel`、`resume`、`retry` |
+| `GET` | `/api/archives/{archiveId}/export?format=jsonl` | 全文流式导出，格式为 `json`（默认）或 `jsonl` |
+
+`GET /api/doctor` 的 `connected` 表示扩展会话可用。`busy` 包含启动中、扫描中和采集中，`collecting` 单独标记采集。`summaryEnabled` 表示已配置模型密钥，不能证明远端可用。`defaultModels` 提供问答各阶段默认值。创建搜索成功返回 HTTP 201。资源忙返回 HTTP 409 和 `code: BUSY`，不会自动排队。检查任务列表后再决定何时重试。
+
+### 普通搜索与结果分页
 
 创建任务的请求体：
 
@@ -224,6 +242,37 @@ CLI 从 `<data-dir>/server.json` 读取本机地址和鉴权凭据。不要把�
 
 新任务的 `options.keyword` 是完整可读表达式，`options.query` 是结构化快照。新结果在原 `Match` 字段之外增加 `evidence` 数组：每项含从 0 开始的 `groupIndex`、`termIndex`、`keyword`、实际命中的 `matchedKeyword`、`kind`、`snippet`、`url`；正文证据另有 `floor` 和 `postId`。旧任务和单关键词结果不增加这些字段。
 
+普通搜索可传 `includeCommunityAliases: true`。主结果与社区候选分开计数，问答任务沿用相同字段表示高相关结果和补充候选。`results` 接受 `from`、`candidateFrom`、`limit`，候选偏移默认跟随主偏移。分别核对 `total`、`candidateTotal`。分页响应还含 `archives`，问答任务含 `answers`。
+
+### 就业问答
+
+对 `POST /api/jobs` 使用以下示例。问题长度为 1–500 字，不同时提交 `keyword` 或 `query`。
+
+```json
+{
+  "mode": "employment",
+  "question": "苹果面试主要考什么？",
+  "boardIds": [235, 459],
+  "concurrency": 20,
+  "requestsPerSecond": 10,
+  "review": { "mode": "smart", "concurrency": 3 },
+  "models": {
+    "plan": { "model": "deepseek-flash", "thinking": "enabled" },
+    "review": { "model": "deepseek-flash", "thinking": "disabled" },
+    "answer": { "model": "deepseek-v4-pro", "thinking": "auto" }
+  }
+}
+```
+
+顶层并发与速率约束论坛读取。`review.concurrency` 单独控制模型审核并发，取值 1–6。策略可选 `quick`、`smart`、`full` 或 `custom`，自定义时传正整数 `review.limit`。只有回答阶段可选自动思考。省略 `review` 和 `models` 时新任务使用示例中的默认配置。
+
+搜索完成或部分完成后自动回答。手动暂停搜索后也可向 `/answer` 提交 `{"run":1}`，轮次取当前任务的 `run`。可附加 `action`，取值为 `pause`、`resume` 或 `finish`。最后一项使用已通过的证据提前回答。生成中返回 202，轮询 GET 的回答数组，按 `run` 匹配 `generating`、`paused`、`failed` 或 `ready`。应检查 `review`、`findings.insufficientEvidence` 和引用。详见[审核和归并](SUMMARY-DESIGN.md#就业问答的证据审核)。
+
+### 普通搜索摘要和全文采集
+
+- **摘要**。普通搜索暂停、取消或结束后，向 `/summarize` 提交 `{"run":1,"action":"start"}`。暂停使用 `pause`。GET 加 `?run=1` 查询状态，若 `needsRetry` 为真，确认可再次计费后才使用 `retry`。完成后加 `?run=1&result=1` 读取 `summary`、`detailed` 和 `failures`。
+- **采集**。向 `/archive` 提交 `{"run":1}`，后续使用返回的采集 `id`。普通搜索选已确认命中，问答选高相关主题。按 `total`、`completed`、`failed`、`posts`、`reused` 判断覆盖。暂停或取消后使用 `resume`，有失败项时可用 `retry`。导出只含已保存楼层，JSON 按主题组织，JSONL 每行一层。后续轮次复用以搜索快照为准。
+
 ## 扫描与完整性
 
 扫描器按版面读取普通主题并合并置顶主题，以主题 ID 去重。目录读取采用重叠分页和两遍复查；遇到非空短页时，会探测下一偏移并确认实际尾部。论坛报告的主题数只作为目录上界。
@@ -254,7 +303,7 @@ CLI 从 `<data-dir>/server.json` 读取本机地址和鉴权凭据。不要把�
 | `finished_unverified` | 已发现主题均有结论，目录完整性未验证 |
 | `partial` | 仍有目录问题、读取错误或未处理项 |
 
-`desiredRunning` 区分临时中断和用户主动停止。断线或登录恢复后，扫描器会核对账号和论坛站点；一致时继续当前轮次，只把遗留的 `working` 主题放回队列。账号变化会清除自动续跑意图并保持暂停。
+`desiredRunning` 区分临时中断和用户主动停止。断线或登录恢复后，扫描器通过 `sameForumAccount` 核对账号和入口。同一 CC98 账号可在官网与已识别的浙大 WebVPN 映射之间切换。自动恢复沿用当前轮次，把遗留的 `working` 主题放回队列。账号变化会清除自动续跑意图并保持暂停。问答不支持指定主题重试，生成回答期间不能恢复同一搜索。
 
 进程启动时，SQLite 会把遗留的活动任务改为 `paused`，同时保留 `desiredRunning=true`。原账号扩展连接后，扫描器继续同一轮次。
 
@@ -265,7 +314,7 @@ CLI 从 `<data-dir>/server.json` 读取本机地址和鉴权凭据。不要把�
 - 本地服务只发送 `boards`、`board`、`pinned`、`topics`、`topic`、`posts` 等固定资源描述。
 - 扩展将资源描述转换为只读 CC98 API 请求，不接受任意 URL。
 - 论坛访问令牌只保存在 `chrome.storage.session` 和页面执行上下文中。
-- 本地服务只保存账号 ID 和论坛站点，用于阻止跨账号恢复；不会收到论坛令牌。
+- 本地服务使用账号 ID 和论坛站点核对恢复权限，不接收论坛令牌。模型密钥与论坛登录态分开管理。
 - 并发请求遇到 401 时共用一次恢复流程，扩展最多自动刷新绑定标签页一次。
 - 新令牌必须通过 `/me` 核对为同一账号，随后才会重试原请求。
 
@@ -280,9 +329,15 @@ CLI 从 `<data-dir>/server.json` 读取本机地址和鉴权凭据。不要把�
 | `server.json` | 本地服务地址、进程信息和本机鉴权凭据 |
 | `server.log` | 后台服务日志 |
 
-数据库不保存全量帖子正文，只保存任务状态和命中片段；多条件查询保存各词的首次证据。条件和证据存入已有 JSON 字段，无需改表。整个 `.cc98/` 已加入 `.gitignore`。
+搜索保存任务状态和命中片段。数据库还会保存别称证据、问答审核记录、摘要步骤以及主动采集的全文，见[持久化模型](ARCHITECTURE.md#持久化模型)。整个 `.cc98/` 已加入 `.gitignore`，不得公开。模型密钥优先读取非空的 `DEEPSEEK_API_KEY`，否则读取数据目录的 `deepseek-key`。可选的公开别称查询读取 `BRAVE_SEARCH_API_KEY`。
 
 ## 验证
+
+修改问答、采集或摘要接口时，可从项目根目录运行以下模拟测试。多任务方案仍在规划中，其验收场景单列在[架构文档](ARCHITECTURE.md#演进顺序与验收)。
+
+```bash
+node --import tsx --test test/employment.test.ts test/archive.test.ts test/summary-runner.test.ts
+```
 
 ```bash
 npm run typecheck
@@ -305,3 +360,6 @@ node --check extension/protocol.js
 
 - [系统架构](ARCHITECTURE.md)
 - [本机 Agent 调用说明](agent.md)
+- [摘要与问答设计](SUMMARY-DESIGN.md)
+- [社区别称与模糊搜索](FUZZY-SEARCH-DESIGN.md)
+- [Windows 免安装版](windows.md)
