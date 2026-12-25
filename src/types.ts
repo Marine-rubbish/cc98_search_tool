@@ -90,8 +90,29 @@ export const defaultModels: EmploymentModels = {
   answer: { model: 'deepseek-v4-pro', thinking: 'auto' },
 };
 
+export interface ReviewPolicy {
+  mode: 'quick' | 'smart' | 'full' | 'custom';
+  concurrency: number;
+  limit?: number;
+}
+
+function parseReview(value: unknown): ReviewPolicy {
+  if (value === undefined) return { mode: 'smart', concurrency: 3 };
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ScanError('INPUT', '审核策略无效');
+  const { mode, concurrency = 3, limit } = value as Partial<ReviewPolicy>;
+  if (mode !== 'quick' && mode !== 'smart' && mode !== 'full' && mode !== 'custom')
+    throw new ScanError('INPUT', '请选择审核策略');
+  if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > 6)
+    throw new ScanError('INPUT', '审核并发数应为 1–6');
+  if (mode !== 'custom') return { mode, concurrency };
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 1)
+    throw new ScanError('INPUT', '审核上限应为正整数');
+  return { mode, concurrency, limit };
+}
+
 export interface SearchOptions {
   mode?: 'employment';
+  review?: ReviewPolicy;
   models?: EmploymentModels;
   keyword: string; query?: SearchQuery; boardIds: number[]; concurrency: number; requestsPerSecond: number; caseSensitive: boolean;
   includeCommunityAliases?: true;
@@ -207,7 +228,7 @@ export function parseOptions(input: unknown): SearchOptions {
   if (v.caseSensitive !== undefined && typeof v.caseSensitive !== 'boolean') throw new ScanError('INPUT', '大小写选项必须是布尔值');
   if (v.includeCommunityAliases !== undefined && typeof v.includeCommunityAliases !== 'boolean')
     throw new ScanError('INPUT', '社区别称选项必须是布尔值');
-  return { keyword, ...(employment && { mode: 'employment', models: parseModels(v.models === undefined ? {} : v.models) }),
+  return { keyword, ...(employment && { mode: 'employment', review: parseReview(v.review), models: parseModels(v.models === undefined ? {} : v.models) }),
     ...(query ? { query } : {}), boardIds: [...new Set(boardIds)], concurrency, requestsPerSecond,
     caseSensitive: !employment && v.caseSensitive === true, ...(!employment && v.includeCommunityAliases === true ? { includeCommunityAliases: true } : {}) };
 }

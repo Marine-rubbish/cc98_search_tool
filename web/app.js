@@ -268,7 +268,7 @@ async function drawJob() {
   if (job.research) $('progress').textContent = employmentProgress(job, activeStatuses.has(job.status));
   $('pause').hidden = !active; $('cancel').hidden = !active || !!job.research;
   $('resume').hidden = active || (!!job.research && job.status === 'finished_unverified');
-  $('resume').disabled = scannerBusy;
+  $('resume').disabled = scannerBusy || !!result.answers?.some(a => a.run === job.run && a.status === 'generating');
   const issues = [...job.issues.map(i => `${i.resource}：${i.message}`), ...job.failures.map(f => `主题 ${f.topicId}：${f.error}`)];
   $('failurePanel').hidden = !issues.length;
   $('failures').replaceChildren(...issues.map(text => { const li = document.createElement('li'); li.textContent = text; return li; }));
@@ -389,7 +389,12 @@ $('searchForm').addEventListener('submit', guarded(async event => {
   startControls();
   try {
     const payload = queryEditor.payload();
-    if (payload.mode === 'employment') payload.models = selectedModels();
+    if (payload.mode === 'employment') {
+      payload.models = selectedModels();
+      const mode = $('reviewMode').value;
+      payload.review = { mode, concurrency: $('reviewConcurrency').valueAsNumber,
+        ...(mode === 'custom' && { limit: $('reviewLimit').valueAsNumber }) };
+    }
     const job = await api('jobs', { ...payload, boardIds: [...selected],
       concurrency: Number($('concurrency').value), requestsPerSecond: Number($('rate').value),
       ...(!payload.mode && { caseSensitive: $('caseSensitive').checked, includeCommunityAliases: $('communityAliases').checked }) });
@@ -418,12 +423,14 @@ for (const action of ['pause', 'cancel', 'resume']) $(action).addEventListener('
   finally { $(action).disabled = false; }
 }));
 
-$('answerAction').addEventListener('click', guarded(async () => {
-  const button = $('answerAction');
-  button.disabled = true;
-  try { await api(`jobs/${jobId}/answer`, { run: Number(button.dataset.run) }); await drawJob(); }
-  finally { button.disabled = false; }
-}));
+for (const [id, action] of [['answerAction', 'resume'], ['pauseReview', 'pause'], ['finishReview', 'finish']]) {
+  const button = $(id);
+  button.addEventListener('click', guarded(async () => {
+    button.disabled = true;
+    try { await api(`jobs/${jobId}/answer`, { run: Number($('answerAction').dataset.run), action }); await drawJob(); }
+    finally { button.disabled = false; }
+  }));
+}
 
 /* 每次多显示 100 条，页面最多渲染 1000 条，更多结果通过导出获取。 */
 $('more').addEventListener('click', guarded(async () => { shown = Math.min(1000, shown + 100); await drawJob(); }));

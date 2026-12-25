@@ -5,6 +5,20 @@ const stages = { plan: '检索规划', review: '证据审核', answer: '最终�
 const modelNames = { 'deepseek-flash': 'Flash', 'deepseek-v4-pro': 'V4 Pro' };
 const thinkingNames = { enabled: '开启', disabled: '关闭', auto: '自动' };
 const preferenceKey = 'cc98.employment.models';
+const reviewNames = { smart: '智能审核', quick: '快速回答', full: '深度调研', custom: '自定义' };
+
+function reviewHint() {
+  const mode = $('reviewMode').value;
+  $('reviewLimitLabel').hidden = $('reviewLimit').disabled = mode !== 'custom';
+  $('reviewHint').textContent = ({
+    smart: '通过至少 30 条且每组至少 5 条，或连续 3 批无新增时停止。稀疏结果可能提前停止。',
+    full: '包含补充候选，审核每个主题已保存的去重片段，耗时和费用可能较高。',
+    quick: '优先送审排名靠前和各分类的代表片段。',
+    custom: '限制送审片段总数，包含已缓存的片段。',
+  })[mode] + ' 每批最多 12 条，DeepSeek 按用量计费。';
+}
+$('reviewMode').addEventListener('change', reviewHint);
+reviewHint();
 
 export function selectedModels() {
   if ($('modelSettings').hidden) return;
@@ -69,7 +83,8 @@ function answerView(answer) {
   coverage.className = 'muted';
   const used = new Set(answer.evidence.map(source => source.topicId)).size;
   coverage.textContent = `第 ${answer.run} 轮 · ${scanLabels[answer.scanStatus]} · 已发现 ${answer.discoveredTopics} 个主题，`
-    + `有楼层证据 ${answer.matchedTopics} 个，本次取材 ${used} 个主题 / ${answer.evidence.length} 个楼层`
+    + `高相关 ${answer.matchedTopics} 个`
+    + (answer.evidence.length ? `，本次取材 ${used} 个主题 / ${answer.evidence.length} 个楼层` : '')
     + (answer.readIssues ? ` · ${answer.readIssues} 项读取问题` : '');
   section.append(coverage);
   if (answer.review) {
@@ -77,13 +92,21 @@ function answerView(answer) {
     const line = document.createElement('p');
     line.className = 'muted';
     line.textContent = `已审核 ${checked} / ${total} 条` + (cached ? `，复用 ${cached} 条` : '')
-      + (answer.reviewed ? `，通过 ${accepted} 条` : '')
-      + groups.map(({ group, count }) => ` · ${group} ${count} 条`).join('');
+      + `，通过 ${accepted} 条，过滤 ${checked - accepted} 条`
+      + groups.map(({ group, count }) => ` · ${group} ${count} 条`).join('')
+      + (answer.review.reason ? ' · ' + answer.review.reason : '');
     section.append(line);
+    if (!answer.reviewed && total) {
+      const progress = document.createElement('progress');
+      progress.max = total;
+      progress.value = checked;
+      progress.setAttribute('aria-label', '证据审核进度');
+      section.append(progress);
+    }
   }
   if (answer.status !== 'ready') {
     const status = document.createElement('p');
-    status.textContent = answer.message || (answer.review && !answer.reviewed ? '正在核实楼层是否符合条件…' : '正在根据本轮已保存的楼层生成回答…');
+    status.textContent = answer.message || answer.stage || (answer.review && !answer.reviewed ? '正在核实楼层是否符合条件…' : '正在根据本轮已保存的楼层生成回答…');
     section.append(status);
     return section;
   }
@@ -145,6 +168,7 @@ export function drawEmployment(job, answers = []) {
   $('nativeNote').hidden = !notes;
   $('nativeNote').textContent = notes;
   const current = answers.find(answer => answer.run === job.run);
+  const policy = job.options.review ?? { mode: 'quick', concurrency: 1 };
   $('taskModels').hidden = !job.options.models;
   if (job.options.models) {
     $('taskModels').textContent = Object.entries(stages).map(([stage, label]) => {
@@ -152,16 +176,20 @@ export function drawEmployment(job, answers = []) {
       const resolved = stage === 'answer' && thinking === 'auto' && typeof current?.thinking === 'boolean'
         ? (current.thinking ? '自动开启' : '自动关闭') : thinkingNames[thinking];
       return label + ' ' + modelNames[model] + '（思考' + resolved + '）';
-    }).join(' · ');
+    }).join(' · ') + ' · ' + reviewNames[policy.mode] + (policy.limit ? '上限 ' + policy.limit + ' 条' : '') + ' · 审核并发 ' + policy.concurrency;
   }
   const canAnswer = !job.desiredRunning && Object.hasOwn(scanLabels, job.status);
-  $('answerHint').textContent = !canAnswer ? '暂停后可以先看已有证据。搜索完成时会自动回答。'
+  $('answerHint').textContent = current?.status === 'generating' ? (current.reviewed ? '正在汇总通过审核的材料。' : '审核期间可以暂停，或使用已通过的材料提前回答。')
+    : !canAnswer ? '暂停后可以先看已有证据。搜索完成时会自动回答。'
     : job.status === 'paused' && !plan ? '还未开始读取帖子。点击「继续搜索」可重新生成检索词。'
     : job.status === 'paused' ? '搜索已暂停。基于已保存楼层回答，或继续查找更多证据。' : '';
-  $('answerAction').hidden = !canAnswer || (current && current.status !== 'failed');
-  $('answerAction').textContent = current?.status === 'failed' ? '重试生成回答' : '基于已有结果回答';
+  const reviewing = canAnswer && current?.review && !current.reviewed && current.status !== 'ready';
+  $('pauseReview').hidden = !reviewing || current.status !== 'generating';
+  $('finishReview').hidden = !reviewing || !current.review.accepted;
+  $('answerAction').hidden = !canAnswer || !!current && !['paused', 'failed'].includes(current.status);
+  $('answerAction').textContent = current?.status === 'paused' ? '继续审核' : current?.status === 'failed' ? '重试生成回答' : '基于已有结果回答';
   $('answerAction').dataset.run = job.run;
-  const key = JSON.stringify([job.id, job.run, answers.map(answer => [answer.run, answer.status, answer.message, answer.review, answer.reviewed])]);
+  const key = JSON.stringify([job.id, job.run, answers.map(answer => [answer.run, answer.status, answer.message, answer.review, answer.reviewed, answer.stage])]);
   if (key === drawnAnswers) return;
   drawnAnswers = key;
   $('answers').replaceChildren(...answers.map(answer => {

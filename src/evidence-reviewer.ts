@@ -9,6 +9,7 @@ export interface Evidence extends SummarySource {
 }
 
 export interface ReviewStats {
+  reason?: string;
   total: number; checked: number; accepted: number; cached: number;
   coverage: { group: string; count: number }[];
 }
@@ -31,11 +32,11 @@ export function publicEvidence({ id, title, board, floor, text, createdAt, topic
 function balanced(rows: Evidence[], groups: string[], limit: number, hints: boolean) {
   const chosen = new Set<Evidence>();
   const queues = groups.map(group => rows.filter(row => hints
-    ? groupHint(row.title + ' ' + row.text, group) : row.group === group));
+    ? groupHint(row.title + ' ' + row.text, group) : row.group === group).reverse());
   while (chosen.size < limit && queues.some(queue => queue.length)) {
     for (const queue of queues) {
-      while (queue.length && chosen.has(queue[0]!)) queue.shift();
-      if (queue.length) chosen.add(queue.shift()!);
+      while (queue.length && chosen.has(queue[queue.length - 1]!)) queue.pop();
+      if (queue.length) chosen.add(queue.pop()!);
       if (chosen.size === limit) break;
     }
   }
@@ -46,12 +47,12 @@ function balanced(rows: Evidence[], groups: string[], limit: number, hints: bool
   return Array.from(chosen, (row, index) => ({ ...row, id: index + 1 }));
 }
 
-export function candidates(rows: Evidence[], scope: ResearchScope) {
+export function candidates(rows: Evidence[], scope: ResearchScope, limit = 48) {
   // 预留一半名额给没有明显分类关键词的高相关楼层。
-  const reserved = balanced(rows, scope.groups, 24, true);
+  const reserved = balanced(rows, scope.groups, Math.min(24, Math.ceil(limit / 2)), true);
   const ids = new Set(reserved.map(row => row.topicId + '/' + row.floor));
   const remaining = rows.filter(row => !ids.has(row.topicId + '/' + row.floor));
-  return [...reserved, ...remaining.slice(0, 48 - reserved.length)]
+  return [...reserved, ...remaining.slice(0, limit - reserved.length)]
     .map((row, index) => ({ ...row, id: index + 1 }));
 }
 
@@ -81,45 +82,73 @@ function parseReviews(value: unknown, batch: Evidence[], scope: ResearchScope) {
 }
 
 export async function reviewEvidence(store: Store, model: ReturnType<typeof createSummarizer>, job: Job,
-  scope: ResearchScope, rows: Evidence[], signal: AbortSignal, progress: (stats: ReviewStats) => void) {
+  scope: ResearchScope, rows: Evidence[], signal: AbortSignal, progress: (stats: ReviewStats) => void, cachedOnly = false) {
   const question = job.options.keyword;
   const setting = job.options.models?.review ?? defaultModels.review;
-  const stats: ReviewStats = { total: rows.length, checked: 0, accepted: 0, cached: 0, coverage: [] };
+  const policy = job.options.review ?? { mode: 'quick', concurrency: 1 };
+  const stats: ReviewStats = { total: rows.length, checked: 0, accepted: 0, cached: 0,
+    coverage: scope.groups.map(group => ({ group, count: 0 })) };
   const decisions = new Map<number, Decision>();
+  function record(row: Evidence, decision: Decision) {
+    decisions.set(row.id, decision);
+    stats.checked++;
+    if (!decision.quote) return;
+    stats.accepted++;
+    const group = stats.coverage.find(g => g.group === decision.group);
+    if (group) group.count++;
+  }
   const pending: { row: Evidence; key: string }[] = [];
   for (const row of rows) {
     const key = createHash('sha256').update(JSON.stringify([instruction, question, scope, { ...row, id: 0 },
       ...(setting.model === 'deepseek-flash' && setting.thinking === 'disabled' ? [] : [setting])])).digest('hex');
     const cached = store.employmentReview(job.id, key);
     if (cached) {
-      decisions.set(row.id, JSON.parse(cached));
+      record(row, JSON.parse(cached));
       stats.cached++;
     } else pending.push({ row, key });
   }
-  stats.checked = stats.cached;
   progress(stats);
-  for (let i = 0; i < pending.length; i += 12) {
+  let empty = 0;
+  // 同一波全部完成后按原始批次顺序判断，避免返回速度影响停止条件。
+  for (let i = 0; i < pending.length;) {
     signal.throwIfAborted();
-    const items = pending.slice(i, i + 12);
-    const batch = items.map(item => item.row);
-    const input = JSON.stringify({ question, scope, candidates: batch.map(publicEvidence) });
-    const parsed = parseReviews(await model.review(instruction, input, signal, setting), batch, scope);
-    signal.throwIfAborted();
-    for (const { row, key } of items) {
-      const decision = parsed.get(row.id)!;
-      store.saveEmploymentReview(job.id, key, JSON.stringify(decision));
-      decisions.set(row.id, decision);
+    if (cachedOnly) { stats.reason = '按要求使用已审核材料'; break; }
+    if (policy.mode === 'smart') {
+      if (stats.accepted >= 30 && stats.coverage.every(g => g.count >= 5)) {
+        stats.reason = '有效证据和分类覆盖已达目标'; break;
+      }
+      if (empty >= 3) { stats.reason = '连续三批没有新增有效证据'; break; }
     }
-    stats.checked = decisions.size;
-    progress(stats);
+    const width = policy.mode === 'smart' ? Math.min(policy.concurrency, 3 - empty) : policy.concurrency;
+    const batches = [];
+    for (let n = 0; n < width && i < pending.length; n++, i += 12) batches.push(pending.slice(i, i + 12));
+    const wave = await Promise.allSettled(batches.map(async items => {
+      const batch = items.map(item => item.row);
+      const input = JSON.stringify({ question, scope, candidates: batch.map(publicEvidence) });
+      const parsed = parseReviews(await model.review(instruction, input, signal, setting), batch, scope);
+      signal.throwIfAborted();
+      let added = 0;
+      for (const { row, key } of items) {
+        const decision = parsed.get(row.id)!;
+        store.saveEmploymentReview(job.id, key, JSON.stringify(decision));
+        record(row, decision);
+        if (decision.quote) added++;
+      }
+      progress(stats);
+      return added;
+    }));
+    signal.throwIfAborted();
+    for (const result of wave) {
+      if (result.status === 'rejected') throw result.reason;
+      empty = result.value ? 0 : empty + 1;
+    }
   }
+  stats.reason ??= '本轮送审队列已完成';
+  progress(stats);
   const accepted: Evidence[] = [];
   for (const row of rows) {
-    const decision = decisions.get(row.id)!;
-    if (decision.quote) accepted.push({ ...row, text: decision.quote, group: decision.group });
+    const decision = decisions.get(row.id);
+    if (decision?.quote) accepted.push({ ...row, text: decision.quote, group: decision.group });
   }
-  stats.accepted = accepted.length;
-  stats.coverage = scope.groups.map(group => ({ group, count: accepted.filter(row => row.group === group).length }));
-  progress(stats);
-  return balanced(accepted, scope.groups, 20, false);
+  return balanced(accepted, scope.groups, accepted.length, false);
 }

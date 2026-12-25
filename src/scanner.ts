@@ -101,6 +101,8 @@ export class Scanner {
     if (this.busy()) throw new ScanError('BUSY', '已有任务运行');
     const job = this.store.get(id);
     if (job.research && topicIds) throw new ScanError('INPUT', '问答任务按保存的检索计划和楼层断点继续');
+    if (job.research && this.store.employmentAnswers(id).some(a => a.run === job.run && a.status === 'generating'))
+      throw new ScanError('BUSY', '请先暂停审核或等待回答生成后再继续搜索');
     if (job.research && job.status === 'finished_unverified') throw new ScanError('INPUT', '这个问题的搜索已完成');
     const session = this.requireSession();
     if (session.accountId !== job.session.accountId || session.forumBase !== job.session.forumBase)

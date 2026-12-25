@@ -169,10 +169,10 @@ export async function startServer(options: {
           if (req.method === 'GET' && action === 'history') return json(res, store.history(job));
           if (action === 'answer' && req.method === 'GET') return json(res, store.employmentAnswers(id));
           if (action === 'answer' && req.method === 'POST') {
-            const input = await body(req) as { run?: unknown } | null;
+            const input = await body(req) as { run?: unknown; action?: unknown } | null;
             if (typeof input?.run !== 'number' || !Number.isSafeInteger(input.run) || input.run < 1)
               throw new ScanError('INPUT', '请提供当前问答任务轮次');
-            const answer = answers.start(store.get(id), input.run);
+            const answer = await answers.control(store.get(id), input.run, input.action);
             return json(res, answer, answer.status === 'generating' ? 202 : 200);
           }
           if (req.method === 'GET' && action === 'summarize') {

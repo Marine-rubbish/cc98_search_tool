@@ -5,10 +5,10 @@ import { resolve } from 'node:path';
 import { startServer } from '../src/server.js';
 import { nextNativePage, parseEmploymentPlan, readEmploymentPage } from '../src/employment.js';
 import { researchScope, supportsCohort } from '../src/research-constraints.js';
-import { candidates } from '../src/evidence-reviewer.js';
+import { candidates, reviewEvidence } from '../src/evidence-reviewer.js';
 import { Site } from '../src/site.js';
 import { Store } from '../src/store.js';
-import { createEmploymentPlanner } from '../src/summarizer.js';
+import { createEmploymentPlanner, createSummarizer } from '../src/summarizer.js';
 import { parseOptions, type Job } from '../src/types.js';
 import { wait } from '../src/pool.js';
 import { Fixture } from './fixture.js';
@@ -214,6 +214,151 @@ test('补充候选单独导出，主结果不足一批时才送审，未通过�
     }
     assert.deepEqual(reviewed, [1, 12]);
   } finally { await app.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('审核配置校验策略、并发及自定义上限', () => {
+  assert.deepEqual(parseOptions(options).review, { mode: 'smart', concurrency: 3 });
+  for (const review of [{ mode: 'custom', limit: 0 }, { mode: 'full', concurrency: 7 }, { mode: 'bad' }])
+    assert.throws(() => parseOptions({ ...options, review }), /审核/);
+});
+
+function reviewFixture(app: Awaited<ReturnType<typeof startServer>>, count: number, review: unknown) {
+  const fixture = forum();
+  const job = app.store.create(parseOptions({ ...options, review }), fixture.identity!, [fixture.boardList[0]!]);
+  job.research!.plan = parseEmploymentPlan(plan, question);
+  for (let id = 1; id <= count; id++) {
+    const topic = { id, boardId: 235, title: '福建事业编', replyCount: 1 };
+    const snippet = '定级经历' + id;
+    app.store.add(job, topic);
+    app.store.finishTopic(job, topic, 'matched', {
+      topicId: id, title: topic.title, boardId: 235, boardName: '求职', kind: 'post', url: '', snippet, relevance: 10,
+      floors: [1, 2].map(floor => ({ snippet, postId: id * 10 + floor, floor, score: 10 })),
+    });
+  }
+  job.status = 'paused';
+  job.desiredRunning = false;
+  app.store.save(job);
+  return job;
+}
+
+test('深度审核跨过第 200 个主题，去重并发、分批汇总并还原原始引用', async () => {
+  const dir = await directory();
+  let running = 0, peak = 0, audited = 0, summaries = 0;
+  const request: typeof fetch = async (_url, init) => {
+    const prompt = JSON.parse(String(init?.body)).messages[1].content.split('\n\n')[0];
+    const { candidates, evidence } = JSON.parse(prompt);
+    let content;
+    if (candidates) {
+      assert.ok(candidates.length <= 12);
+      peak = Math.max(peak, ++running);
+      await wait(candidates[0].id === 1 ? 20 : 2);
+      running--;
+      audited += candidates.length;
+      content = { results: candidates.map((e: EvidenceRow) => ({ id: e.id, accepted: true, quote: e.text })) };
+    } else {
+      summaries++;
+      assert.ok(prompt.length <= 8000);
+      const last = evidence.at(-1);
+      content = { items: [{ text: last.text, sourceIds: [last.id] }], insufficientEvidence: false };
+    }
+    return Response.json({ choices: [{ message: { content: JSON.stringify(content) } }] });
+  };
+  const app = await startServer({ dataDir: dir, port: 0, transport: forum(), summary: { apiKey: 'fixture', fetch: request } });
+  try {
+    const job = reviewFixture(app, 205, { mode: 'full', concurrency: 3 });
+    await client(app)('jobs/' + job.id + '/answer', { run: 1 });
+    const answer = () => app.store.employmentAnswers(job.id)[0]!;
+    await until(() => answer().status !== 'generating');
+    assert.equal(answer().status, 'ready', answer().message);
+    assert.equal(audited, 205);
+    assert.equal(peak, 3);
+    assert.ok(summaries > 1);
+    assert.equal(answer().review?.accepted, 205);
+    assert.deepEqual(answer().findings?.items[0]?.sourceIds, [205]);
+    assert.match(answer().findings!.sources[0]!.url, /topic\/205\/1#1/);
+  } finally { await app.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+type EvidenceRow = { id: number; text: string };
+
+test('暂停、续审命中缓存，支持只用已完成批次回答', async () => {
+  const dir = await directory();
+  const requests: number[] = [];
+  const llm = model();
+  const request: typeof fetch = async (url, init) => {
+    const { candidates } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content.split('\n\n')[0]);
+    if (candidates) {
+      requests.push(candidates[0].id);
+      if ([2, 4].includes(requests.length)) await new Promise((_, reject) =>
+        init?.signal?.addEventListener('abort', () => reject(new Error('paused')), { once: true }));
+    }
+    return llm.summary.fetch(url, init);
+  };
+  const app = await startServer({ dataDir: dir, port: 0, transport: forum(), summary: { apiKey: 'fixture', fetch: request } });
+  try {
+    const job = reviewFixture(app, 60, { mode: 'full', concurrency: 1 });
+    const action = (action: string) => client(app)('jobs/' + job.id + '/answer', { run: 1, action });
+    const answer = () => app.store.employmentAnswers(job.id)[0]!;
+    await action('resume');
+    await until(() => requests.length === 2);
+    await action('pause');
+    assert.equal(answer().status, 'paused');
+    assert.equal(answer().review?.accepted, 12);
+    await action('resume');
+    await until(() => requests.length === 4);
+    assert.equal(answer().review?.cached, 12);
+    await action('finish');
+    await until(() => answer().status === 'ready');
+    assert.deepEqual(requests, [1, 13, 13, 25]);
+    assert.equal(answer().review?.accepted, 24);
+    assert.equal(answer().review?.total, 60);
+  } finally { await app.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('智能审核达到有效目标或连续三批无新增即停，快速和自定义按上限截断', async () => {
+  const dir = await directory(), llm = model();
+  let reject = false;
+  const request: typeof fetch = async (url, init) => {
+    if (!reject) return llm.summary.fetch(url, init);
+    const { candidates } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content);
+    const results = candidates.map((row: EvidenceRow) => ({ id: row.id, accepted: false }));
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ results }) } }] });
+  };
+  const app = await startServer({ dataDir: dir, port: 0, transport: forum(), summary: { apiKey: 'fixture', fetch: request } });
+  try {
+    for (const [mode, limit, checked, deny] of [['smart', 0, 36, false], ['smart', 0, 36, true],
+      ['quick', 0, 48, false], ['custom', 17, 17, false]] as const) {
+      reject = deny;
+      const job = reviewFixture(app, 70, { mode, limit, concurrency: 1 });
+      await client(app)('jobs/' + job.id + '/answer', { run: 1 });
+      const answer = () => app.store.employmentAnswers(job.id)[0]!;
+      await until(() => answer().status !== 'generating');
+      assert.equal(answer().status, 'ready', answer().message);
+      assert.equal(answer().review?.checked, checked);
+      assert.equal(answer().review?.accepted, deny ? 0 : checked);
+    }
+  } finally { await app.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test('智能审核达到 30 条后仍补齐缺少的分类', async () => {
+  const store = new Store(), fixture = forum();
+  try {
+    const job = store.create(parseOptions(options), fixture.identity!, [fixture.boardList[0]!]);
+    const scope = researchScope('按后端和算法分组', {});
+    const rows = Array.from({ length: 72 }, (_, i) => ({
+      id: i + 1, topicId: i + 1, title: '就业', board: '求职', text: '经历' + i, floor: 1, url: '',
+    }));
+    const reviewer = createSummarizer(fixture, { apiKey: 'fixture', fetch: async (_url, init) => {
+      const { candidates } = JSON.parse(JSON.parse(String(init?.body)).messages[1].content);
+      const results = candidates.map((r: EvidenceRow) => ({
+        id: r.id, accepted: true, quote: r.text, group: r.id <= 36 ? '后端' : '算法',
+      }));
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ results }) } }] });
+    } });
+    const passed = await reviewEvidence(store, reviewer, job, scope, rows, new AbortController().signal, () => {});
+    assert.equal(passed.length, 72);
+    assert.equal(passed.filter(row => row.group === '算法').length, 36);
+  } finally { store.close(); }
 });
 
 test('问答只允许指定模型，只有回答阶段支持自动思考', () => {

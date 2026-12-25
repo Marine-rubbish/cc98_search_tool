@@ -24,7 +24,18 @@
             <div id="modelGrid"><span>阶段</span><span>模型</span><span>思考</span></div>
             <p class="muted" id="modelHint" aria-live="polite"></p>
           </div>
-          <p class="muted">DeepSeek 按用量计费，每轮最多审核 48 条楼层片段。</p>
+          <label class="label" for="reviewMode">证据审核策略</label>
+          <select id="reviewMode">
+            <option value="smart">智能审核 · 按证据覆盖停止</option>
+            <option value="quick">快速回答 · 最多 48 条</option>
+            <option value="full">深度调研 · 全部已保存片段</option>
+            <option value="custom">自定义审核上限</option>
+          </select>
+          <div class="review-options">
+            <label>审核并发数<input id="reviewConcurrency" type="number" min="1" max="6" required value="3"></label>
+            <label id="reviewLimitLabel" hidden>最多审核条数<input id="reviewLimit" type="number" min="1" required value="200" disabled></label>
+          </div>
+          <p class="muted" id="reviewHint" aria-live="polite"></p>
           <p id="employmentKeyHint" class="query-warning" hidden>请在数据目录的 deepseek-key 文件中填入 DeepSeek API Key，然后重启本地服务。</p>
         </fieldset>
         <div id="keywordPanel"><label for="keyword" class="muted">关键词（按完整文字匹配）</label><input id="keyword" class="keyword" placeholder="例如：面试" maxlength="200" required></div>
@@ -78,6 +89,8 @@
           <p id="nativeNote" class="muted" hidden></p>
           <p id="answerHint" class="muted" role="status"></p>
           <button type="button" id="answerAction" class="secondary" hidden>基于已有结果回答</button>
+          <button type="button" id="pauseReview" class="secondary" hidden>暂停审核</button>
+          <button type="button" id="finishReview" class="secondary" hidden>基于已通过的证据回答</button>
           <div id="answers"></div>
         </section>
         <section id="summaryPanel" class="summary-panel" aria-label="AI 总结" hidden>

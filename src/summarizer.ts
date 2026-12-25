@@ -18,7 +18,7 @@ const systemPrompt = '你负责根据本次 CC98 搜索材料写中文摘要，�
   + '只有完全没有可支撑的相关事实时才返回空 items，并同时将 insufficientEvidence 设为 true。';
 
 export interface SummaryOptions { apiKey?: string; fetch?: typeof fetch; timeoutMs?: number }
-export type SummaryMode = 'short' | 'detailed' | 'merge' | 'answer';
+export type SummaryMode = 'short' | 'detailed' | 'merge' | 'answer' | 'digest';
 export interface SummarySource { id: number; title: string; floor: number; url: string }
 export interface SummaryItem { heading?: string; text: string; sourceIds: number[] }
 export interface SummaryUsage { cacheHit: number; cacheMiss: number; output: number }
@@ -31,6 +31,12 @@ export interface SummaryFindings {
 }
 
 const summaryFormats = {
+  digest: {
+    maxTokens: 2048, maxItems: 4, maxChars: 180,
+    instruction: '为后续就业回答压缩本批 evidence，保留与 question 和 scope 相关的数字、条件、差异和反例。'
+      + '每条仅引用同组证据，最多四条，沿用当前批次 id。不要将片段数当作独立人数。',
+    example: '{"items":[{"text":"本批发现","sourceIds":[1]}],"insufficientEvidence":false}',
+  },
   answer: {
     maxTokens: 4096, maxItems: 12, maxChars: 350,
     instruction: '直接回答材料中 question 的就业问题，开头给出判断和适用条件。只使用 evidence 中有编号的楼层片段。'
@@ -241,7 +247,7 @@ export function createSummarizer(
     const format = summaryFormats[mode];
     const user = `${prompt}\n\n输出要求\n${format.instruction}每项正文不超过${format.maxChars}字。\nJSON 格式示例：${format.example}`;
     const { content, usage } = await requestModel(key, request, systemPrompt, user, reason ? 12288 : format.maxTokens,
-      signal, timeoutMs ?? (mode === 'answer' ? 120_000 : 40_000), model, reason);
+      signal, timeoutMs ?? (mode === 'answer' || mode === 'digest' ? 120_000 : 40_000), model, reason);
     const result = parseOutput(content, sources.length, mode);
     signal.throwIfAborted();
     const cited = new Set(result.items.flatMap(item => item.sourceIds));
