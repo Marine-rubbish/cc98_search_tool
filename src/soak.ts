@@ -540,7 +540,7 @@ async function localApi(dataDir: string) {
 }
 
 function active(status: string) {
-  return ['running', 'waiting_connection', 'waiting_login'].includes(status);
+  return ['queued', 'running', 'waiting_connection', 'waiting_login'].includes(status);
 }
 
 export async function runSoak(

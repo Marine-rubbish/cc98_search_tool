@@ -126,6 +126,30 @@ function client(app: Awaited<ReturnType<typeof startServer>>) {
     headers: { Authorization: `Bearer ${app.token}`, 'Content-Type': 'application/json' }, body: data === undefined ? undefined : JSON.stringify(data) });
 }
 
+test('普通搜索与就业问答同时提交，暂停普通搜索后问答继续，期间采集互斥', async () => {
+  const dir = await directory(), fixture = forum(), llm = model();
+  fixture.delay = 35;
+  const app = await startServer({ dataDir: dir, port: 0, transport: fixture, summary: llm.summary, globalRate: 50 });
+  try {
+    const api = client(app);
+    const [ordinary, ai] = await Promise.all([api('jobs', { keyword: '定级', boardIds: [235] }), api('jobs', options)]);
+    assert.equal(ordinary.status, 201);
+    assert.equal(ai.status, 201);
+    const job: Job = await ordinary.json(), research: Job = await ai.json();
+    const { schedule } = await (await api('doctor')).json();
+    assert.equal(schedule.running, 2);
+    assert.equal(schedule.models.limit, 6);
+    assert.equal(schedule.forum.concurrency, 20);
+    assert.equal((await api('jobs/' + job.id + '/pause', {})).status, 200);
+    assert.equal((await api('jobs/' + job.id + '/archive', { run: 1 })).status, 409);
+    await app.scanner.settled();
+    await until(() => app.store.employmentAnswers(research.id)[0]?.status === 'ready');
+    assert.equal(app.store.get(job.id).status, 'paused');
+    assert.equal(app.store.get(research.id).status, 'finished_unverified');
+    assert.deepEqual(llm.calls(), [1, 1]);
+  } finally { await app.close(); await rm(dir, { recursive: true, force: true, maxRetries: 3 }); }
+});
+
 test('苹果面试拆分混合主体，板规和无关面经不入选，孤立主体只进补充候选', async () => {
   const asked = '苹果面试';
   const generated = { facets: [

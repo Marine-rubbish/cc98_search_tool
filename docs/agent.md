@@ -35,8 +35,8 @@
 前置条件：用户已双击启动文件或运行 npm run open，并在 Chrome 中打开已登录的 CC98。
 首次使用需加载本项目的 Chrome 扩展；扩展会自动连接，无需手填配对码。
 
-执行 npm run --silent cli -- doctor，确认 connected 为 true，busy 为 false。
-如果 busy 为 true，先查询已有任务，说明占用情况，不要自动暂停其他任务或重复提交。
+执行 npm run --silent cli -- doctor，确认 connected 为 true，collecting 为 false。
+busy 为 true 时先查已有任务，避免重复提交。搜索已满会排队，记录返回的任务 ID，按 ID 轮询。不要自动暂停其他任务。
 默认就业范围为求职广场 235、实习兼职 459，并发 20。
 执行 npm run --silent cli -- search "用户关键词" --preset employment --concurrency 20。
 从 JSON 读取任务 id，定期用 status 查询，再用 results 分页取结果。
@@ -52,7 +52,7 @@ finished_unverified 只表示已处理已发现的主题，不能声称找齐范
 
 用户关键词应作为独立进程参数传入，不要拼接到未经转义的 shell 命令中。
 
-当前一个本地服务只允许一个活跃搜索，全文采集与搜索互斥。多页面可以查询不同任务。`--concurrency` 指单个任务的论坛读取并发，`--preset employment` 只指定版面。多个独立搜索要逐个执行。[B、B+、C](ARCHITECTURE.md#多任务搜索架构规划) 是备选设计，不能调用假设中的排队接口。
+当前使用 [B+ 共享读取](ARCHITECTURE.md#多任务搜索架构规划)，每个服务最多同时执行 5 个搜索。`--concurrency` 控制单任务的论坛读取并发，`--preset employment` 只指定版面。`doctor.schedule.queue` 按先后列出排队 ID，`queued` 表示已受理，等空位后自动开始。全文采集与搜索互斥。
 
 多词需求可先调用 `suggest "词列表"` 取得查询 JSON，检查组内和组间的 AND/OR 及别名，再保存为文件并执行 `search --query-file query.json --preset employment`。建议完全在本地运行；未知词不会丢弃，词典只扩展等价叫法。用户给出的组合关系优先于词典默认建议。
 
@@ -146,7 +146,7 @@ CLI 从 `.cc98/server.json` 读取服务地址和本地连接凭据。调用 HTT
 }
 ```
 
-版面目录刷新在扫描期间会返回忙碌状态，避免额外请求叠加扫描并发。
+搜索期间允许刷新版面目录，建议优先请求 `/api/boards?cached=1`。全文采集期间只能使用已有缓存。
 
 组合查询用 `query` 替代 `keyword`，完整格式见[普通搜索与结果分页](DEVELOPMENT.md#普通搜索与结果分页)。响应中的 `options.query` 保存固定条件，`options.keyword` 是可读说明。`evidence` 中的 `groupIndex` 和 `termIndex` 从 0 开始。报告时区分各楼层证据，不能把 OR 短路结果描述成全帖所有词的命中清单。
 

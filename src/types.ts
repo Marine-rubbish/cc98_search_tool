@@ -29,7 +29,7 @@ export interface Transport {
   /* 订阅连接会话变化；返回取消订阅函数。 */
   onSession(listener: (session: Session | null) => void): () => void;
   /* 读取一个受限资源，支持取消；HTTP 状态由请求池统一判断是否重试。 */
-  read(resource: Resource, signal?: AbortSignal): Promise<Reply>;
+  read(resource: Resource, signal?: AbortSignal, fresh?: boolean): Promise<Reply>;
 }
 
 /* 版面目录项；详情接口还应提供用于分页的 topicCount。 */
@@ -57,6 +57,7 @@ export interface Post {
 }
 /* finished_unverified 表示已发现主题均有结论；partial 表示仍有读取问题或未处理项。 */
 export type JobStatus =
+  | 'queued'
   | 'running'
   | 'waiting_connection'
   | 'waiting_login'
@@ -148,6 +149,8 @@ export interface Issue { resource: string; code: string; message: string }
 export interface DirectoryCursor { pass: number; boardIndex: number; from: number }
 /* 一个搜索任务的当前轮次；恢复时递增 run，历史状态和结果仍留在数据库。 */
 export interface Job {
+  selectedTopics?: number[];
+  queuedAt?: number;
   id: string;
   run: number;
   status: JobStatus;

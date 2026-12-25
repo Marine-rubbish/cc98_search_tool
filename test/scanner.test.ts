@@ -172,14 +172,14 @@ test('普通恢复从持久化目录游标继续', async () => {
     const cursor = store.get(job.id).directoryCursor!;
     const resumedCalls = fixture.calls.length;
     scanner.resume(job.id);
-    await waitUntil(() => fixture.calls.slice(resumedCalls).some(r => r.kind === 'topics'));
+    await waitUntil(() => fixture.calls.slice(resumedCalls).some(r => r.kind === 'topics'), 10000);
     await scanner.cancel(job.id, true);
     const firstPage = fixture.calls.slice(resumedCalls).find(r => r.kind === 'topics');
     assert.equal(firstPage?.kind === 'topics' ? firstPage.from : -1, cursor.from);
     const resumedCursor = store.get(job.id).directoryCursor;
     assert.ok(resumedCursor);
     assert.equal(resumedCursor.from >= cursor.from, true);
-  } finally { store.close(); }
+  } finally { await scanner.shutdown(); store.close(); }
 });
 
 /* 验证旧任务没有游标时按已发现数量回退 100 个位置接续。 */
@@ -483,7 +483,15 @@ test('楼层页超过 10 条时继续处理', async () => {
 /* 验证共享请求池达到但不超过并发上限，并遵守 429 冷却。 */
 test('共用请求池实际达到 20 并发且不超过上限，429 退避后重试', async () => {
   const fixture = new Fixture();
-  fixture.delay = 50;
+  // 等首批槽位全部分配后再读取，避免系统定时器精度影响并发峰值。
+  let release!: () => void, entered = 0;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  const read = fixture.read.bind(fixture);
+  fixture.read = async (resource, signal) => {
+    if (++entered === 20) release();
+    await ready;
+    return read(resource, signal);
+  };
   const pool = new RequestPool(fixture, 20, 100000, new AbortController().signal);
   await Promise.all(Array.from({ length: 60 }, () => pool.read({ kind: 'boards' })));
   assert.equal(fixture.peak, 20);

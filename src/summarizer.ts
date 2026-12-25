@@ -17,7 +17,35 @@ const systemPrompt = '你负责根据本次 CC98 搜索材料写中文摘要，�
   + '材料能支持任何相关事实时至少写一项。证据不足以完整回答时将 insufficientEvidence 设为 true。'
   + '只有完全没有可支撑的相关事实时才返回空 items，并同时将 insufficientEvidence 设为 true。';
 
-export interface SummaryOptions { apiKey?: string; fetch?: typeof fetch; timeoutMs?: number }
+export interface SummaryOptions { apiKey?: string; fetch?: typeof fetch; timeoutMs?: number; slots?: ModelSlots }
+
+// 规划、审核、回答与摘要共享配额。等待期间可取消，不占用模型响应超时。
+export class ModelSlots {
+  private waiting = new Set<() => void>();
+  private active = 0;
+  constructor(private limit = 6) {}
+  stats() { return { active: this.active, queued: this.waiting.size, limit: this.limit }; }
+  acquire(signal: AbortSignal) {
+    signal.throwIfAborted();
+    return new Promise<() => void>((resolve, reject) => {
+      const cancel = () => { this.waiting.delete(start); reject(signal.reason); };
+      const start = () => {
+        this.waiting.delete(start);
+        signal.removeEventListener('abort', cancel);
+        this.active++;
+        resolve(() => {
+          this.active--;
+          this.waiting.values().next().value?.();
+        });
+      };
+      if (this.active < this.limit) start();
+      else {
+        this.waiting.add(start);
+        signal.addEventListener('abort', cancel, { once: true });
+      }
+    });
+  }
+}
 export type SummaryMode = 'short' | 'detailed' | 'merge' | 'answer' | 'digest';
 export interface SummarySource { id: number; title: string; floor: number; url: string }
 export interface SummaryItem { heading?: string; text: string; sourceIds: number[] }
@@ -165,10 +193,13 @@ function parseOutput(content: unknown, sourceCount: number, mode: SummaryMode) {
 
 async function requestModel(
   apiKey: string, request: typeof fetch, system: string, prompt: string, maxTokens: number, signal: AbortSignal, timeoutMs: number,
-  model = 'deepseek-flash', thinking = false,
+  model = 'deepseek-flash', thinking = false, slots?: ModelSlots, onStart?: () => void,
 ) {
+  const release = await slots?.acquire(signal);
   const timeout = AbortSignal.timeout(timeoutMs);
   try {
+    signal.throwIfAborted();
+    onStart?.();
     const response = await request('https://api.deepseek.com/chat/completions', {
       method: 'POST', redirect: 'error', signal: AbortSignal.any([signal, timeout]),
       headers: { Authorization: `Bearer ${apiKey}`, 'Content-Type': 'application/json' },
@@ -215,22 +246,22 @@ async function requestModel(
     if (code === 'EACCES' || code === 'EPERM')
       throw new ScanError('SUMMARY_UPSTREAM', `系统拒绝了本地服务到 DeepSeek 的网络连接（${code}）。请在可联网的终端重新启动本地服务`);
     throw new ScanError('SUMMARY_UPSTREAM', '暂时无法连接 DeepSeek，请重试');
-  }
+  } finally { release?.(); }
 }
 
-export function createEmploymentPlanner({ apiKey, fetch: request = fetch, timeoutMs = 90_000 }: SummaryOptions) {
+export function createEmploymentPlanner({ apiKey, fetch: request = fetch, timeoutMs = 90_000, slots }: SummaryOptions) {
   return async (question: string, signal: AbortSignal, setting = defaultModels.plan) => {
     if (!apiKey?.trim()) throw new ScanError('SUMMARY_DISABLED', '请先配置 DeepSeek API Key');
     const today = new Date(Date.now() + 8 * 3600000).toISOString().slice(0, 10);
     const { content } = await requestModel(apiKey.trim(), request, planInstruction, JSON.stringify({ question, today }),
-      8192, signal, timeoutMs, setting.model, setting.thinking === 'enabled');
+      8192, signal, timeoutMs, setting.model, setting.thinking === 'enabled', slots);
     signal.throwIfAborted();
     return parseEmploymentPlan(parseModelJson(content), question);
   };
 }
 
 export function createSummarizer(
-  transport: Transport, { apiKey, fetch: request = fetch, timeoutMs }: SummaryOptions = {},
+  transport: Transport, { apiKey, fetch: request = fetch, timeoutMs, slots }: SummaryOptions = {},
 ) {
   const key = apiKey?.trim();
   const checkSession = (job: Job) => {
@@ -243,11 +274,10 @@ export function createSummarizer(
     mode: SummaryMode, reason = false, model: ModelSetting['model'] = mode === 'answer' ? defaultModels.answer.model : 'deepseek-flash') {
     if (!key) throw new ScanError('SUMMARY_DISABLED', '请在数据目录的 deepseek-key 文件中填入 API Key，然后重启本地服务');
     signal.throwIfAborted();
-    beforeRequest(prompt);
     const format = summaryFormats[mode];
     const user = `${prompt}\n\n输出要求\n${format.instruction}每项正文不超过${format.maxChars}字。\nJSON 格式示例：${format.example}`;
     const { content, usage } = await requestModel(key, request, systemPrompt, user, reason ? 12288 : format.maxTokens,
-      signal, timeoutMs ?? (mode === 'answer' || mode === 'digest' ? 120_000 : 40_000), model, reason);
+      signal, timeoutMs ?? (mode === 'answer' || mode === 'digest' ? 120_000 : 40_000), model, reason, slots, () => beforeRequest(prompt));
     const result = parseOutput(content, sources.length, mode);
     signal.throwIfAborted();
     const cited = new Set(result.items.flatMap(item => item.sourceIds));
@@ -259,7 +289,7 @@ export function createSummarizer(
       if (!key) throw new ScanError('SUMMARY_DISABLED', '请先配置 DeepSeek API Key');
       const thinking = setting.thinking === 'enabled';
       const { content } = await requestModel(key, request, instruction, prompt, thinking ? 12288 : 4096, signal,
-        timeoutMs ?? (thinking ? 120_000 : 60_000), setting.model, thinking);
+        timeoutMs ?? (thinking ? 120_000 : 60_000), setting.model, thinking, slots);
       return parseModelJson(content);
     },
     async extract(job: Job, matches: Match[], shutdown: AbortSignal, beforeRequest: (prompt: string) => void) {

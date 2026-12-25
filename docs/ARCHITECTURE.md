@@ -2,7 +2,7 @@
 
 [返回用户说明](../README.md) · [开发者文档](DEVELOPMENT.md) · [本机 Agent 调用说明](agent.md)
 
-**当前版本在同一个服务实例内只允许一个搜索任务运行。** 多个网页可以查看不同任务。下文的 [B、B+、C 多任务方案](#多任务搜索架构规划) 均为设计备选，当前没有多任务开关或排队接口。
+**当前版本采用 [B+ 独立扫描与共享请求](#b-独立扫描与共享请求)。** 同一服务可同时运行 5 个搜索，超过容量后按入队顺序启动。B 描述基础调度，C 为后续备选。
 
 ## 设计目标
 
@@ -13,7 +13,7 @@
 - Chrome 扩展复用用户已经登录的 CC98 标签页。
 - 本地 Node.js 服务负责扫描、匹配、状态管理和结果查询。
 - SQLite 持久化任务、轮次、目录游标和主题结论。
-- 同一轮搜索的目录发现、主题读取和核对共用请求池。摘要回读、全文采集各自建池，并发和退避按池生效。
+- 每轮扫描、摘要回读和全文采集各自建池，统一经过 `SharedForum` 限流。模型请求由 `ModelSlots` 单独调度。
 - 搜索结果明确区分“处理完成”和“目录完整性已验证”。
 
 ## 总体架构
@@ -53,15 +53,15 @@ flowchart LR
     Answer --> Store
     Summary --> Store
     Archive --> Store
-    Summary --> SummaryPool --> Bridge
-    Archive --> ArchivePool --> Bridge
-    Answer --> AI[DeepSeek]
-    Summary --> AI
+    Summary --> SummaryPool --> SharedForum[共享读取与全局限流]
+    Archive --> ArchivePool --> SharedForum
+    Answer --> Slots[ModelSlots] --> AI[DeepSeek]
+    Summary --> Slots
     Scanner -.->|可选公开别称查询| Public[Brave Search]
     HTTP --> Store
     Scanner --> Store
     Scanner --> Pool
-    Pool --> Bridge
+    Pool --> SharedForum --> Bridge
     Bridge <-->|受限资源消息| Extension
     Extension -->|executeScript| Tab
     Tab -->|HTTPS 只读请求| CC98[CC98 API / WebVPN]
@@ -79,7 +79,7 @@ flowchart LR
 
 | 流程 | 调度与数据来源 | 停止与恢复 |
 | --- | --- | --- |
-| 普通搜索、AI 问就业 | 共用一个 `Scanner`。启动中、扫描中或采集中再次启动或恢复搜索会返回忙碌 | 暂停或取消后可手动开启新轮次。断线自动恢复沿用原轮次 |
+| 普通搜索、AI 问就业 | `Scanner` 按任务 ID 管理运行和排队，同一任务不能重复运行 | 运行或排队时均可暂停和取消。手动恢复开启新轮次，自动恢复沿用原轮次 |
 | 就业问答 | 先生成计划，再用站内主题检索和目录补扫找帖。回答阶段读取本轮保存的片段，按任务和轮次管理 | 暂停审核后复用已完成判断。生成回答期间不能续搜同一任务 |
 | 普通搜索全量摘要 | `SummaryRunner` 同时执行一份报告，按命中主题回读论坛，再分批提取和归并 | 可单独暂停，已完成步骤保存在 SQLite |
 | 全文采集 | `ArchiveRunner` 同时执行一次采集，与搜索互斥。为命中主题回读全文，独立导出 JSON 或 JSONL | 按采集 ID 恢复或重试，后续轮次可复用基线一致的已完成主题 |
@@ -93,7 +93,7 @@ flowchart LR
 | 谁决定读下一页 | 各任务 | 各任务 | 统一调度器汇总各任务需求 |
 | 谁拥有目录游标 | 各任务 | 各任务 | 共享扫描计划记录物理进度，各任务记录自身覆盖 |
 | 同页同时读取 | 各发一次 | 合并符合条件的在途请求 | 计划内读取一次，分发给多个匹配器 |
-| 后加入的任务 | 从自身起点扫描 | 从自身起点扫描，有效缓存可减少请求 | 订阅未读范围，补扫或回放已读范围 |
+| 后加入的任务 | 从自身起点扫描 | 从自身起点扫描，只复用尚未结束的读取 | 订阅未读范围，补扫或回放已读范围 |
 | 主要新增成本 | 公平调度与多任务恢复 | 请求等价性、取消隔离、数据新鲜度 | 动态订阅、进度拆分、版本及覆盖核对 |
 
 ### B 独立扫描与共享限流
@@ -111,9 +111,9 @@ flowchart TD
     RB --> DB
 ```
 
-把 `Scanner.active` 的单任务职责拆为任务管理器和每个任务的执行上下文。管理器按任务 ID 管理等待、运行、取消信号和完成通知。任务保留各自的查询快照、目录游标、主题队列和版本核对器。暂停 A 只撤销 A 的排队请求和在途读取，B 继续推进。
+`Scanner.active` 保存各任务的取消控制器和完成通知，`waiting` 保存有序队列，`recovery` 按任务合并连接恢复等待。每个任务独立保存查询快照、目录游标、主题队列和版本核对器。
 
-可先试验最多 5 个活跃搜索、全局 20 个在途论坛请求和每秒 10 次启动，超额任务排队。以上为建议值。每个任务自己的并发和速率仍是上限。按任务轮转取请求，空闲额度可借用，收到 429 后同一限流范围内的任务共同退避。为实现真正的全局上限，版面预读、重试、摘要回读和采集也要经过同一调度入口。模型调用单独限流，首版保留搜索与采集互斥。
+服务允许 5 个活跃搜索，等待连接或登录的搜索也占用位置。每个请求池先限制自身并发和提交频率。全局调度器按池轮转，最多同时读取 20 个论坛资源，默认每秒启动 10 次。版面预读、重试、摘要回读和采集都消耗这个预算。收到 429 后所有池共同冷却。模型调用最多同时 6 个。
 
 ### B+ 独立扫描与共享请求
 
@@ -123,7 +123,7 @@ flowchart TD
     B[任务 B 的独立扫描器] --> P
     P --> Key{可复用同一读取吗}
     Key -->|已有在途请求| Join[登记订阅者]
-    Key -->|后续可选的有效缓存| Reply[向有效订阅者返回数据]
+    Reply[向有效订阅者返回数据副本]
     Key -->|需要新请求| Queue[全局调度器]
     Queue --> Read[经扩展读取一次]
     Read --> Reply
@@ -132,14 +132,14 @@ flowchart TD
     Reply --> MB[任务 B 匹配和保存]
 ```
 
-在 B 的扫描器与调度器之间引入共享读取层，沿用 `Transport.read(resource, signal)` 的调用形式。先实现进行中请求合并（Singleflight），请求结束即清理映射。此阶段错峰请求仍会再次访问论坛。后续可按资源类型引入短期内存缓存，再评估 SQLite 增量缓存。
+`src/shared-forum.ts` 在请求进入调度队列时登记资源，允许后来的任务加入等待中或已发出的同一读取。请求完成后立即移除映射，错峰读取会重新访问论坛。当前没有跨请求正文缓存。
 
 - **请求等价性**。键包含账号、论坛身份、会话代次、资源种类和完整参数，包括版面或主题 ID、检索词、偏移、页大小等。切换账号、权限或连接时隔离旧响应。每个订阅者独立处理数据，避免共享可变主题对象。
-- **核对新鲜度**。目录发现、正文读取后的版本核对和变化重读需要区分。核对不能复用发现阶段的旧响应，也不能加入在自己读完正文前就发出的核对请求。不能证明满足时序时直接重新读取。
+- **核对新鲜度**。核对目录、正文后的详情确认、变化重读、重试和全文采集使用 `fresh`，每次单独发出请求，仍遵守全局预算。
 - **独立取消**。每个调用方单独订阅，暂停 A 只移除 A。最后一个订阅者退出才取消底层请求。成功、失败和取消都要释放映射，重试统一计入预算。
-- **计数**。任务记录逻辑读取数，调度器另记实际请求数、合并数、缓存命中数和限流等待时间。同一次论坛访问不能在全局统计里重复计费或计数。
+- **计数**。任务的 `requests` 按本任务请求池的逻辑尝试计数。服务的 `schedule.forum.requests` 统计实际提交给扩展的读取，`joined` 统计加入既有请求的次数，`cooldownMs` 为剩余冷却时间。服务重启后全局计数清零。
 
-### C 统一扫描与多任务分发
+### C 统一扫描与多任务分发（规划中）
 
 ```mermaid
 flowchart TD
@@ -163,7 +163,7 @@ flowchart TD
 
 ### 演进顺序与验收
 
-建议按 B 的职责拆分，首个多任务版本直接实现 B+ 的在途合并。保留现有匹配器、按任务和轮次隔离的存储及扩展请求协议。网页把全局忙碌状态拆为服务容量、队列位置和当前任务状态。恢复逻辑需遍历所有有运行意图的任务，逐个核对账号并按容量调度。
+当前已实现 B+ 的在途合并，网页展示服务容量、队列位置和各任务状态。以下场景可用于回归验收。
 
 | 验收场景 | 应观察到的结果 |
 | --- | --- |
@@ -220,6 +220,7 @@ flowchart TD
 |   |-- archive-export.ts        # 全文 JSON 和 JSONL 流式导出
 |   |-- topic-verifier.ts        # 短帖批量目录核对和逐帖回退
 |   |-- pool.ts                  # 并发限制、请求频率、重试和退避
+|   |-- shared-forum.ts          # 全局轮转、限流、合并读取和独立取消
 |   |-- site.ts                  # CC98 资源读取语义与响应校验
 |   |-- matcher.ts               # UBB、Markdown 和纯文本匹配
 |   |-- query.ts                 # 分组条件校验、规范化和可读表达式
@@ -252,6 +253,7 @@ flowchart TD
     |-- employment.test.ts       # 就业问答和证据审核
     |-- summary-runner.test.ts   # 全量摘要与报告恢复
     |-- archive.test.ts          # 采集、复用与导出
+    |-- shared-forum.test.ts     # 合并、限流、取消、排队和重启恢复
     |-- scanner.test.ts          # 扫描、分页、恢复和限频测试
     |-- query.test.ts            # 条件校验、词典建议和布尔真值表
     |-- faceted.test.ts          # 多词证据、HTTP/CLI 和带延迟的扫描对照
@@ -279,6 +281,8 @@ flowchart TD
 
 启动脚本会启动或复用本地服务，再打开搜索页。扩展从本地页面的隔离世界读取连接信息，检查 CC98 标签页、登录态和 API 地址，通过 `/me` 确认账号，最后向 Bridge 发送 `hello` 建立连接。
 
+网页和扩展弹窗的「新开搜索」都在新标签页打开 `/#new`，片段标识只在浏览器内使用。页面保留全局调度信息，轮询时不自动选中历史任务。选中或创建任务后，地址切换到该任务的 `?job=…`。自动重连不会创建标签页。
+
 首次绑定需要本地搜索页。绑定信息保存后，扩展可以直接重连本地服务。论坛访问令牌只存在于浏览器会话和页面执行上下文，本地服务只接收账号 ID、论坛站点和请求结果。
 
 ## 搜索主链路
@@ -294,6 +298,7 @@ sequenceDiagram
     participant Verifier as TopicVerifier
     participant Store as SQLite
     participant Pool as RequestPool
+    participant Shared as SharedForum
     participant Bridge
     participant Extension as Chrome 扩展
     participant CC98
@@ -302,24 +307,32 @@ sequenceDiagram
     Client->>Server: POST /api/jobs
     Server->>Scanner: start(options)
     Scanner->>Pool: 准备阶段读取版面目录
-    Pool->>Bridge: 转发读取并核对会话
+    Pool->>Shared: 提交版面读取
+    Shared->>Bridge: 核对会话后按全局预算转发
     Bridge->>Extension: read(resource)
     Extension->>CC98: 只读 API 请求
     CC98-->>Extension: JSON 响应
     Extension-->>Bridge: reply
     Scanner->>Store: 创建任务和目录游标
+    opt 运行位置已满
+        Scanner->>Store: 保存 queued 和入队顺序
+        Scanner->>Scanner: 有空位后按顺序启动
+    end
 
     par 目录发现
         Scanner->>Pool: 读取普通主题与置顶主题
-        Pool->>Bridge: 受限资源请求
+        Pool->>Shared: 按池限制提交频率
+        Shared->>Bridge: 仅发送未合并的请求
         Scanner->>Store: 去重并写入 pending
     and 主题处理
         Scanner->>Store: claim pending
         Scanner->>Pool: 读取所需详情和楼层
+        Pool->>Shared: 可合并同一会话的相同读取
         Scanner->>Scanner: 提取可见文本并匹配
         opt 可批量核对的短帖
             Scanner->>Verifier: 暂存基线与结论，保持 working
             Verifier->>Pool: 正文结束后按来源页读取新目录
+            Pool->>Shared: 强制新读取，仍受全局限流
             Verifier->>Scanner: 确认结论，或逐帖读取详情并按需重扫
         end
         Scanner->>Store: 保存命中、候选、未命中、范围外或错误状态
@@ -414,11 +427,11 @@ sequenceDiagram
 
 自动恢复要求同一账号。`sameForumAccount` 接受原入口或已识别为同一 CC98 的官网与浙大 WebVPN 映射路径。其他 WebVPN 目标不因域名相同而等价。历史主题链接可按当前入口展示，原始任务和归档站点保留。切换账号、手动暂停或取消会清除 `desiredRunning`。
 
-服务重启时，SQLite 会把遗留的活动任务标记为 `paused`，但保留运行意图。原账号扩展重新连接后，Scanner 将遗留的 `working` 主题放回 `pending`，继续原轮次，不重扫已完成主题。
+服务重启时，SQLite 把运行和排队任务标记为 `paused`，保留 `desiredRunning`、排队时间 `queuedAt` 和指定主题范围 `selectedTopics`。同账号重连后先恢复原活动任务，再按排队顺序补位。遗留的 `working` 主题回到 `pending`，继续原轮次。
 
 ## 任务状态
 
-任务从 `running` 进入 `waiting_connection` 或 `waiting_login` 后，同账号恢复会回到当前轮次。手动暂停、取消或账号变化会结束自动续跑意图。用户从 `paused` 或 `cancelled` 手动恢复时会创建新轮次，旧轮次继续保留。正常结束使用 `finished_unverified`，仍有读取问题时使用 `partial`。
+容量已满时任务进入 `queued`，有空位后进入 `running`。任务从 `running` 进入 `waiting_connection` 或 `waiting_login` 后，同账号恢复会回到当前轮次。手动暂停、取消或账号变化会结束自动续跑意图。用户从 `paused` 或 `cancelled` 手动恢复时会创建新轮次，旧轮次继续保留。正常结束使用 `finished_unverified`，仍有读取问题时使用 `partial`。
 
 ## Soak 长跑
 

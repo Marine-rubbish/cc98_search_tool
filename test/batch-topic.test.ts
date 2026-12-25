@@ -331,7 +331,6 @@ test('旧记录和无效来源沿用逐帖核对，接口伪造的来源不用�
 test('进程重启后重读遗留 working，保留已确认主题', async t => {
   await mkdir('test-artifacts', { recursive: true });
   const directory = await mkdtemp(resolve('test-artifacts', 'batch-restart-'));
-  t.after(() => rm(directory, { recursive: true, force: true }));
   const path = resolve(directory, 'tasks.sqlite');
   let store = new Store(path);
   const fixture = new BatchFixture(3);
@@ -348,6 +347,7 @@ test('进程重启后重读遗留 working，保留已确认主题', async t => {
   store = new Store(path);
   const scanner = new Scanner(store, fixture);
   t.after(async () => { await scanner.shutdown(); store.close(); });
+  t.after(() => rm(directory, { recursive: true, force: true, maxRetries: 3 }));
   await waitUntil(() => store.get(job.id).status !== 'paused');
   await scanner.settled();
   const final = store.get(job.id);

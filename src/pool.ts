@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { Reply, Resource, Transport } from './types.js';
 import { ScanError } from './types.js';
+import { sameForumAccount } from './site.js';
 
 /* 等待指定毫秒数；任务取消时立即拒绝 Promise，供限速和轮询共用。 */
 export const wait = (ms: number, signal?: AbortSignal) => sleep(ms, undefined, { signal });
@@ -25,8 +26,9 @@ export class RequestPool {
   }
 
   /* 排队读取资源并返回响应数据；最多尝试四次，登录或会话错误交由扫描器暂停。 */
-  async read(resource: Resource): Promise<unknown> {
+  async read(resource: Resource, fresh = false): Promise<unknown> {
     this.signal.throwIfAborted();
+    const expected = this.transport.session();
     await new Promise<void>(resolve => {
       /* 由 drain 分配槽位后才唤醒请求，避免多个等待者同时越过并发限制。 */
       this.queue.push(() => { this.active++; resolve(); });
@@ -45,7 +47,10 @@ export class RequestPool {
         this.requests++;
         let reply: Reply;
         try {
-          reply = await this.transport.read(resource, this.signal);
+          const current = this.transport.session();
+          if (expected && current && !sameForumAccount(expected, current))
+            throw new ScanError('SESSION_CHANGED', '浏览器账号或站点已改变', true);
+          reply = await this.transport.read(resource, this.signal, fresh || attempt > 0);
         } catch (error) {
           this.signal.throwIfAborted();
           /* 会话断开需要人工恢复；其余传输异常按 0.5、1、2 秒间隔重试。 */

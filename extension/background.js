@@ -408,10 +408,7 @@ function status() {
 
 /* 搜索页只能由用户点击时打开，后台定时重连不会反复创建标签页。 */
 async function openSearch() {
-  const tabs = await chrome.tabs.query({});
-  const existing = tabs.find(tab => localPagePort(tab.url) === (localServer?.port || 9876));
-  if (existing) await chrome.tabs.update(existing.id, { active: true });
-  else await chrome.tabs.create({ url: `http://127.0.0.1:${localServer?.port || 9876}/` });
+  await chrome.tabs.create({ url: `http://127.0.0.1:${localServer?.port || 9876}/#new` });
 }
 
 /* 处理弹窗发来的状态、连接、登录辅助、刷新和断开操作。 */

@@ -67,7 +67,7 @@ export function parseTopic(v: unknown): Topic {
 /* 将论坛原始响应转换成扫描器使用的类型，并集中检查必需字段。 */
 export class Site {
   /* 注入只读资源请求函数，使接口解析与浏览器传输、限速策略分离。 */
-  constructor(private read: (r: Resource) => Promise<unknown>) {}
+  constructor(private read: (r: Resource, fresh?: boolean) => Promise<unknown>) {}
 
   /* 展开“分类 -> 版面”目录，供界面选择具体扫描范围。 */
   async boards() {
@@ -104,15 +104,15 @@ export class Site {
   }
 
   /* 读取主题详情，确认 ID 和实际所属版面，避免跨版置顶扩大搜索范围。 */
-  async topic(id: number) {
-    const t = parseTopic(await this.read({ kind: 'topic', id }));
+  async topic(id: number, fresh = false) {
+    const t = parseTopic(await this.read({ kind: 'topic', id }, fresh));
     if (t.id !== id || !t.boardId) throw new ScanError('SCHEMA', '主题所属版面或 ID 无效');
     return t;
   }
 
   /* 按主题偏移量读取一页目录；from 从 0 开始，size 由调用方指定。 */
-  async topics(id: number, from: number, size: number) {
-    return array(await this.read({ kind: 'topics', id, from, size })).map(parseTopic);
+  async topics(id: number, from: number, size: number, fresh = false) {
+    return array(await this.read({ kind: 'topics', id, from, size }, fresh)).map(parseTopic);
   }
 
   async searchTopics(id: number, keyword: string, from: number) {
@@ -128,8 +128,8 @@ export class Site {
   async pinned(id: number) { return array(await this.read({ kind: 'pinned', id })).map(parseTopic); }
 
   /* 从指定偏移量读取最多 10 个楼层，校验楼层字段及可选的所属主题 ID。 */
-  async posts(id: number, from: number, includeMetadata = false): Promise<Post[]> {
-    return array(await this.read({ kind: 'posts', id, from, size: 10 })).map(value => {
+  async posts(id: number, from: number, includeMetadata = false, fresh = false): Promise<Post[]> {
+    return array(await this.read({ kind: 'posts', id, from, size: 10 }, fresh)).map(value => {
       const p = object(value);
       if (p.topicId !== undefined && p.topicId !== id) throw new ScanError('SCHEMA', '楼层所属主题不一致');
       /* 删除楼层可能没有正文，仍保留 ID 和楼层号供扫描器检查分页连续性。 */

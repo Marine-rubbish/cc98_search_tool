@@ -55,7 +55,7 @@ export class Store {
       WHERE json_extract(data, '$.status')='running'`).run();
     /* 旧进程的请求已丢失；保留运行意图，等待同账号扩展连接后继续原轮次。 */
     for (const job of this.list()) {
-      const interrupted = ['running', 'waiting_connection', 'waiting_login'].includes(job.status);
+      const interrupted = ['queued', 'running', 'waiting_connection', 'waiting_login'].includes(job.status);
       let changed = false;
       if (job.desiredRunning === undefined) {
         job.desiredRunning = interrupted;
@@ -154,6 +154,7 @@ export class Store {
       delete job.research.retryDirectory;
     }
     job.run++;
+    job.selectedTopics = selected;
     job.status = 'running';
     job.desiredRunning = true;
     job.startedAt = new Date().toISOString();

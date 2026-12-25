@@ -192,6 +192,10 @@ test('首次使用无需输入配置，自动发现非默认端口并完成连�
   assert.equal(result.connected, true);
   assert.equal(JSON.stringify(result).includes(key), false);
   assert.equal(worker.created.length, 0);
+  await worker.message('open-search');
+  await worker.message('open-search');
+  assert.deepEqual(worker.created, ['http://127.0.0.1:9888/#new', 'http://127.0.0.1:9888/#new']);
+  assert.equal(worker.sockets.length, 1);
   worker.sockets[0]?.close();
 });
 
@@ -352,7 +356,7 @@ test('等待登录时保留操作入口；缺少服务或论坛时不自动新�
   assert.match((await missing.message('status')).state, /npm run open/);
   assert.equal(missing.created.length, 0);
   await missing.message('open-search');
-  assert.deepEqual(missing.created, ['http://127.0.0.1:9876/']);
+  assert.deepEqual(missing.created, ['http://127.0.0.1:9876/#new']);
 });
 
 test('标签页休眠时跳过脚本注入，唤醒后自动连接', async () => {

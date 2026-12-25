@@ -14,6 +14,7 @@
   <div class="workspace">
     <aside class="panel">
       <form id="searchForm">
+        <a id="newSearch" href="/#new" target="_blank" rel="noopener">新开搜索 ↗</a>
         <label for="queryMode" class="label">想找什么？</label>
         <select id="queryMode" aria-label="搜索方式"><option value="keyword">单关键词</option><option value="employment">AI 问就业</option><option value="query">分面组合 · 多关键词</option></select>
         <fieldset id="employmentPanel" hidden disabled>
@@ -65,6 +66,12 @@
       </form>
     </aside>
     <section class="results-panel">
+      <p id="legacyService" class="coverage" hidden>当前后台服务仅支持单任务。请等搜索、采集和 AI 回答结束后，停止并重新启动本地服务，再刷新页面。</p>
+      <section id="schedule" hidden aria-label="搜索调度">
+        <div class="schedule-heading"><strong id="capacity"></strong><span id="budget"></span></div>
+        <p id="readStats" class="muted"></p>
+        <nav id="activeJobs" aria-label="运行和排队中的任务"></nav>
+      </section>
       <div class="results-heading"><h2>搜索结果</h2><select id="jobSelect" aria-label="任务历史"><option value="">暂无任务</option></select></div>
       <div id="empty" class="empty"><div class="empty-mark">↗</div><h3 id="emptyHeading">从一个关键词开始</h3><p id="emptyHint">即使只在靠后的回复中出现，也会返回所属主题。</p></div>
       <div id="jobPanel" hidden>

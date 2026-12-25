@@ -94,7 +94,7 @@ test('启动器进程退出后服务仍可用，重复打开复用进程并保�
       }
       assert.throws(() => process.kill(pid!, 0));
     }
-    await rm(dir, { recursive: true, force: true });
+    await rm(dir, { recursive: true, force: true, maxRetries: 4 });
   }
 });
 
@@ -129,7 +129,8 @@ test('停止器安全停止后台服务，重复停止保持幂等', async () =>
     assert.throws(() => process.kill(service.pid!, 0), { code: 'ESRCH' });
     assert.deepEqual(await stop({ dataDir: dir }), { stopped: false, alreadyStopped: true });
   } finally {
-    await rm(dir, { recursive: true, force: true });
+    // Windows 在进程退出后可能短暂持有 SQLite 共享内存文件。
+    await rm(dir, { recursive: true, force: true, maxRetries: 4 });
   }
 });
 

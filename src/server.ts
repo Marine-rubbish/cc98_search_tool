@@ -6,9 +6,10 @@ import { randomBytes } from 'node:crypto';
 import { Bridge, sameSecret } from './bridge.js';
 import { Store } from './store.js';
 import { Scanner } from './scanner.js';
+import { SharedForum } from './shared-forum.js';
 import { defaultModels, parseOptions, errorInfo, ScanError } from './types.js';
 import { suggestQuery } from './dictionary.js';
-import { createEmploymentPlanner, createSummarizer, summaryBatchSize, type SummaryOptions } from './summarizer.js';
+import { createEmploymentPlanner, createSummarizer, ModelSlots, summaryBatchSize, type SummaryOptions } from './summarizer.js';
 import { SummaryRunner } from './summary-runner.js';
 import { EmploymentAnswers } from './employment-answers.js';
 import { ArchiveRunner } from './archive-runner.js';
@@ -63,6 +64,7 @@ async function readDeepSeekKey(dataDir: string): Promise<string | undefined> {
  */
 export async function startServer(options: {
   port?: number; dataDir?: string; transport?: Transport; token?: string; summary?: SummaryOptions;
+  globalRate?: number;
   publicAliasSearch?: (companies: string[]) => Promise<CommunityAlias[]>;
 } = {}) {
   const dataDir = resolve(options.dataDir ?? resolve(root, '.cc98'));
@@ -87,9 +89,9 @@ export async function startServer(options: {
   let answers: EmploymentAnswers;
   const server = createServer((req, res) => { void handle(req, res); });
   const bridge = new Bridge(server, secret);
-  const transport = options.transport ?? bridge;
+  const transport = new SharedForum(options.transport ?? bridge, 20, options.globalRate ?? Number(process.env.CC98_GLOBAL_RATE || 10));
   const apiKey = options.summary?.apiKey ?? (process.env.DEEPSEEK_API_KEY?.trim() || await readDeepSeekKey(dataDir));
-  const modelOptions = { ...options.summary, apiKey };
+  const modelOptions = { ...options.summary, apiKey, slots: new ModelSlots() };
   const summarizer = createSummarizer(transport, modelOptions);
 
   /* 为任务详情补充当前轮次计数和主题级失败项。 */
@@ -132,7 +134,8 @@ export async function startServer(options: {
           const connected = !!transport.session();
           return json(res, {
             connected,
-            connection: transport === bridge ? bridge.diagnostics() : { connected },
+            connection: options.transport ? { connected } : bridge.diagnostics(),
+            schedule: { ...scanner.schedule(), models: modelOptions.slots.stats() },
             busy: scanner.busy(),
             collecting: archives.busy(),
             defaultConcurrency: 20,
@@ -274,6 +277,7 @@ export async function startServer(options: {
       await reports.close();
       await scanner.shutdown();
       await answers.close();
+      transport.close();
       await bridge.close();
       await new Promise<void>((done, reject) => { server.close(error => error ? reject(error) : done()); server.closeIdleConnections(); });
       store.close();

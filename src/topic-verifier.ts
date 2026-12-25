@@ -118,7 +118,7 @@ export class TopicVerifier<T = Match> {
     if (group.length > 1) {
       const source = group[0]!.topic.directoryPage!;
       try {
-        const page = await this.site.topics(source.boardId, source.from, source.size);
+        const page = await this.site.topics(source.boardId, source.from, source.size, true);
         this.signal.throwIfAborted();
         const byId = new Map(page.map(topic => [topic.id, topic]));
         /* 超长页或重复 ID 不能用于确认任何结论。短页按 ID 分别核对。 */

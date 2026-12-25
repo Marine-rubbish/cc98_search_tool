@@ -1,6 +1,7 @@
 import { Store } from './store.js';
 import { Site, sameForumAccount, topicUrl } from './site.js';
 import { RequestPool, wait } from './pool.js';
+import { SharedForum } from './shared-forum.js';
 import { compileQuery, visibleText, type CompiledQuery } from './matcher.js';
 import { companyQuery, createPublicAliasSearch, extractCommunityAliases, queryCompanies, snapshotAliases } from './community-aliases.js';
 import { queryKey } from './query.js';
@@ -18,41 +19,54 @@ interface EmploymentTools {
 
 /*
  * 组织一次完整搜索：读取版面目录、发现主题、并发扫描楼层并持久化结果。
- * 同一时刻只允许一个任务运行；暂停、取消和致命错误通过共享 AbortController 收束。
+ * 每个任务独立保存游标、匹配和取消状态，跨任务只共享论坛读取。
  */
 export class Scanner {
-  private active?: { job: Job; abort: AbortController; done: Promise<void> };
-  private recovery?: { jobId: string; promise: Promise<void> };
-  private starting = false;
+  private active = new Map<string, { job: Job; abort: AbortController; done: Promise<void> }>();
+  private waiting = new Map<string, Job>();
+  private recovery = new Map<string, Promise<void>>();
+  private starting = 0;
+  private preparations = new AbortController();
+  private lastQueueTime = 0;
+  private closing = false;
+  private transport: SharedForum;
+  private ownsTransport: boolean;
   private unsubscribe: () => void;
 
   /* 注入持久化存储和浏览器传输；Scanner 不直接依赖 SQLite 或 WebSocket 细节。 */
-  constructor(readonly store: Store, private transport: Transport, private publicAliases = createPublicAliasSearch(),
-    private employment?: EmploymentTools, private collecting = () => false) {
+  constructor(readonly store: Store, transport: Transport, private publicAliases = createPublicAliasSearch(),
+    private employment?: EmploymentTools, private collecting = () => false, private capacity = 5) {
+    if (!Number.isInteger(capacity) || capacity < 1 || capacity > 5) throw new Error('搜索任务容量应为 1–5');
+    this.ownsTransport = !(transport instanceof SharedForum);
+    this.transport = transport instanceof SharedForum ? transport : new SharedForum(transport, 20, 50);
     this.unsubscribe = this.transport.onSession(session => this.resumeDesired(session));
   }
 
-  /* 启动准备阶段和实际扫描阶段都算忙碌，用于拒绝并行任务和目录刷新。 */
-  busy() { return this.starting || !!this.active || this.collecting(); }
+  busy() { return !!this.starting || !!this.active.size || !!this.waiting.size || this.collecting(); }
 
-  /* 使用低并发读取当前账号可见的版面目录，扫描期间禁止刷新。 */
+  schedule() {
+    return { capacity: this.capacity, running: this.active.size, preparing: this.starting,
+      queue: [...this.waiting.keys()], forum: this.transport.stats() };
+  }
+
+  /* 扫描时允许刷新目录，实际请求共用全局预算。 */
   async boards(preferCached = false): Promise<Board[]> {
     if (preferCached) {
       const cached = this.store.cachedBoards(this.requireSession());
       if (cached) return cached;
     }
-    if (this.busy()) throw new ScanError('BUSY', '扫描期间请沿用已加载的版面目录');
-    this.starting = true;
+    if (this.collecting() || this.closing) throw new ScanError('BUSY', '采集期间请沿用已加载的版面目录');
+    this.starting++;
     try {
       const session = this.requireSession();
-      const pool = new RequestPool(this.transport, 1, 5, new AbortController().signal);
+      const pool = new RequestPool(this.transport, 1, 5, this.preparations.signal);
       const boards = await new Site(r => pool.read(r)).boards();
       const current = this.requireSession();
       if (!sameForumAccount(current, session))
         throw new ScanError('SESSION_CHANGED', '读取期间浏览器会话已改变，请刷新版面', true);
       this.store.saveBoards(session, boards);
       return boards;
-    } finally { this.starting = false; }
+    } finally { this.starting--; }
   }
 
   /* 返回当前浏览器会话；未连接时抛出可暂停错误，提示用户重新连接。 */
@@ -64,13 +78,13 @@ export class Scanner {
 
   /* 校验版面范围和会话稳定性，创建任务后在后台启动扫描。 */
   async start(options: SearchOptions): Promise<Job> {
-    if (this.busy()) throw new ScanError('BUSY', '已有任务运行，请先暂停或取消');
+    if (this.collecting() || this.closing) throw new ScanError('BUSY', '请先暂停全文采集');
     if (options.mode === 'employment' && !this.employment?.enabled)
       throw new ScanError('SUMMARY_DISABLED', '请先在本地服务中配置 DeepSeek API Key，再使用 AI 问就业');
-    this.starting = true;
+    this.starting++;
     try {
       const session = this.requireSession();
-      const pool = new RequestPool(this.transport, 1, options.requestsPerSecond, new AbortController().signal);
+      const pool = new RequestPool(this.transport, 1, options.requestsPerSecond, this.preparations.signal);
       const boards = await new Site(r => pool.read(r)).boards();
       const selected = options.boardIds.map(id => {
         const b = boards.find(b => b.id === id);
@@ -88,17 +102,19 @@ export class Scanner {
       const current = this.requireSession();
       if (!sameForumAccount(current, session))
         throw new ScanError('SESSION_CHANGED', '浏览器会话已改变，请重新开始', true);
+      if (this.closing) throw new ScanError('BUSY', '服务正在停止');
       this.store.saveBoards(session, boards);
       const job = this.store.create(options, session, selected);
       if (job.research) job.requests = pool.requests;
       this.launch(job);
       return this.store.get(job.id);
-    } finally { this.starting = false; }
+    } finally { this.starting--; }
   }
 
   /* 使用原账号和站点开启新一轮扫描；指定主题时跳过目录发现并只领取这些主题。 */
   resume(id: string, topicIds?: readonly number[]) {
-    if (this.busy()) throw new ScanError('BUSY', '已有任务运行');
+    if (this.closing || this.collecting() || this.active.has(id) || this.waiting.has(id))
+      throw new ScanError('BUSY', '任务正在运行、排队或采集中');
     const job = this.store.get(id);
     if (job.research && topicIds) throw new ScanError('INPUT', '问答任务按保存的检索计划和楼层断点继续');
     if (job.research && this.store.employmentAnswers(id).some(a => a.run === job.run && a.status === 'generating'))
@@ -108,13 +124,13 @@ export class Scanner {
     if (!sameForumAccount(session, job.session))
       throw new ScanError('ACCOUNT', '请在 CC98 官网或浙大 WebVPN 中登录创建该任务的同一 CC98 账号，再重新连接');
     const selected = topicIds ? [...new Set(topicIds)] : undefined;
-    this.launch(this.store.resume(job, selected), selected);
+    this.launch(this.store.resume(job, selected));
     return this.store.get(id);
   }
 
   /* 暂停或取消任务；活动任务先中止并等待协程落盘，非活动任务直接改状态。 */
   async cancel(id: string, paused = false) {
-    const active = this.active;
+    const active = this.active.get(id);
     if (active?.job.id === id) {
       active.job.status = paused ? 'paused' : 'cancelled';
       active.job.desiredRunning = false;
@@ -124,7 +140,9 @@ export class Scanner {
       await active.done;
     } else {
       const job = this.store.get(id);
-      if (['running', 'waiting_connection', 'waiting_login', 'paused'].includes(job.status)) {
+      this.waiting.delete(id);
+      if (['queued', 'running', 'waiting_connection', 'waiting_login', 'paused'].includes(job.status)) {
+        delete job.queuedAt;
         job.status = paused ? 'paused' : 'cancelled';
         job.desiredRunning = false;
         job.message = paused ? '任务已暂停，可以恢复' : '任务已取消，可以恢复';
@@ -136,45 +154,112 @@ export class Scanner {
 
   /* 服务关闭时保留运行意图，使同账号扩展重连后继续当前轮次。 */
   async shutdown() {
+    this.closing = true;
+    this.preparations.abort();
     this.unsubscribe();
-    if (!this.active) return;
-    this.active.job.status = 'paused';
-    this.active.job.desiredRunning = true;
-    this.active.job.message = '服务已停止，等待原账号的 Chrome 扩展连接';
-    this.store.save(this.active.job);
-    this.active.abort.abort();
-    await this.active.done;
+    for (const job of this.waiting.values()) {
+      job.status = 'paused';
+      this.store.save(job);
+    }
+    this.waiting.clear();
+    for (const { job, abort } of this.active.values()) {
+      if (job.desiredRunning) {
+        job.status = 'paused';
+        job.message = '服务已停止，等待原账号的 Chrome 扩展连接';
+        this.store.save(job);
+      }
+      abort.abort();
+    }
+    await this.settled();
+    if (this.ownsTransport) this.transport.close();
   }
 
   /* 等待当前后台任务结束；测试和服务关闭流程使用。 */
-  async settled() { await this.active?.done; }
+  async settled() {
+    while (this.active.size) await Promise.all([...this.active.values()].map(task => task.done));
+  }
 
   /* 建立本轮取消控制器并保存完成 Promise，结束后仅清理同一个活动记录。 */
-  private launch(job: Job, topicIds?: readonly number[]) {
+  private launch(job: Job) {
+    if (this.active.size >= this.capacity || this.waiting.size) {
+      job.status = 'queued';
+      job.queuedAt ??= Math.max(Date.now(), this.lastQueueTime + 1);
+      this.lastQueueTime = Math.max(this.lastQueueTime, job.queuedAt);
+      job.message = '等待空闲搜索位置';
+      this.waiting.set(job.id, job);
+      this.store.save(job);
+      if (this.active.size < this.capacity) this.drain();
+      return;
+    }
+    this.execute(job);
+  }
+
+  private execute(job: Job) {
+    if (job.status === 'queued' || job.queuedAt !== undefined) {
+      job.status = 'running';
+      delete job.message;
+      delete job.queuedAt;
+      this.store.save(job);
+    }
     const abort = new AbortController();
     const active = { job, abort, done: Promise.resolve() };
-    this.active = active;
-    active.done = this.run(job, abort, topicIds).finally(() => { if (this.active === active) this.active = undefined; });
+    this.active.set(job.id, active);
+    active.done = this.run(job, abort, job.selectedTopics).finally(() => {
+      this.active.delete(job.id);
+      this.drain();
+    });
+  }
+
+  private drain() {
+    const session = this.transport.session();
+    if (!session || this.closing || this.collecting()) return;
+    for (const job of this.waiting.values()) {
+      if (!sameForumAccount(session, job.session)) {
+        this.waiting.delete(job.id);
+        job.status = 'paused';
+        job.desiredRunning = false;
+        delete job.queuedAt;
+        job.message = '浏览器账号或站点已改变，任务保持暂停';
+        this.store.save(job);
+      } else if (this.active.size < this.capacity) {
+        this.waiting.delete(job.id);
+        this.execute(job);
+      }
+    }
   }
 
   /* 服务重启后只恢复仍有运行意图的同账号任务，不创建新轮次。 */
   private resumeDesired(session: ReturnType<Transport['session']>) {
-    if (!session || this.busy()) return;
-    const job = this.store.list().find(candidate => candidate.desiredRunning && candidate.status === 'paused');
-    if (!job) return;
-    if (!sameForumAccount(session, job.session)) {
-      job.desiredRunning = false;
-      job.message = '浏览器账号或站点与待恢复任务不一致，任务保持暂停';
-      this.store.save(job);
-      return;
+    if (!session || this.closing || this.collecting()) return;
+    this.drain();
+    const jobs = this.store.list().filter(job => job.desiredRunning && job.status === 'paused')
+      .sort((a, b) => (a.queuedAt ?? 0) - (b.queuedAt ?? 0) || a.startedAt.localeCompare(b.startedAt));
+    for (const job of jobs) {
+      if (this.active.has(job.id) || this.waiting.has(job.id)) continue;
+      if (!sameForumAccount(session, job.session)) {
+        job.desiredRunning = false;
+        job.message = '浏览器账号或站点与待恢复任务不一致，任务保持暂停';
+        this.store.save(job);
+        continue;
+      }
+      this.launch(this.store.continueRun(job));
     }
-    this.launch(this.store.continueRun(job));
   }
 
   /* 所有工作协程共享一个会话等待，恢复后继续原请求和原扫描轮次。 */
   private waitForRecovery(job: Job, error: ScanError, signal: AbortSignal) {
-    if (this.recovery?.jobId === job.id) return this.recovery.promise;
-    job.status = ['AUTH', 'AUTH_REQUIRED'].includes(error.code) ? 'waiting_login' : 'waiting_connection';
+    const waiting = this.recovery.get(job.id);
+    const login = ['AUTH', 'AUTH_REQUIRED'].includes(error.code);
+    if (waiting) {
+      // 排队请求可能先收到断线通知，随后在途请求才返回更准确的登录错误。
+      if (login && job.status === 'waiting_connection') {
+        job.status = 'waiting_login';
+        job.message = error.message;
+        this.store.save(job);
+      }
+      return waiting;
+    }
+    job.status = login ? 'waiting_login' : 'waiting_connection';
     job.desiredRunning = true;
     job.message = error.message;
     this.store.save(job);
@@ -187,7 +272,7 @@ export class Scanner {
       };
       const aborted = () => finish(() => reject(signal.reason));
       const connected = (session: ReturnType<Transport['session']>) => {
-        if (!session) return;
+        if (!session || signal.aborted) return;
         if (!sameForumAccount(session, job.session)) {
           job.status = 'paused';
           job.desiredRunning = false;
@@ -209,10 +294,10 @@ export class Scanner {
       unsubscribe = this.transport.onSession(connected);
     });
     const shared = promise.finally(() => {
-      if (this.recovery?.promise === shared) this.recovery = undefined;
+      this.recovery.delete(job.id);
     });
-    this.recovery = { jobId: job.id, promise: shared };
-    return this.recovery.promise;
+    this.recovery.set(job.id, shared);
+    return shared;
   }
 
   /* 并行运行目录发现和主题工作协程，最后根据问题项决定任务结束状态。 */
@@ -221,7 +306,7 @@ export class Scanner {
     const started = Date.now(), previousMs = job.research?.elapsedMs ?? 0, previousRequests = job.requests;
     const query = compileQuery(job.options);
     const pool = new RequestPool(this.transport, job.options.concurrency, job.options.requestsPerSecond, signal);
-    const site = new Site(async r => {
+    const site = new Site(async (r, fresh) => {
       while (true) {
         signal.throwIfAborted();
         try {
@@ -229,7 +314,7 @@ export class Scanner {
           const session = this.requireSession();
           if (!sameForumAccount(session, job.session))
             throw new ScanError('SESSION_CHANGED', '浏览器账号或标签页已改变', true);
-          const data = await pool.read(r);
+          const data = await pool.read(r, fresh);
           signal.throwIfAborted();
           return data;
         } catch (error) {
@@ -532,7 +617,7 @@ export class Scanner {
     const expected = topic.replyCount + 1;
     pages: for (let from = 0;;) {
       signal.throwIfAborted();
-      const posts = await site.posts(topic.id, from);
+      const posts = await site.posts(topic.id, from, false, !verifier);
       signal.throwIfAborted();
       if (!posts.length) {
         if (from === 0) throw new ScanError('PAGINATION', `主题 ${topic.id} 未返回可读楼层`);
@@ -593,7 +678,7 @@ export class Scanner {
   private async verifyTopic(
     job: Job, topic: Topic, site: Site, signal: AbortSignal, query: CompiledQuery, fromDirectory: boolean, conclusion: TopicConclusion | undefined,
   ) {
-    const after = await site.topic(topic.id);
+    const after = await site.topic(topic.id, true);
     signal.throwIfAborted();
     if (!sameTopic(topic, after)) {
       /* 目录可能已经过期，复用最新详情重扫一次；回退不再走目录优化路径。 */

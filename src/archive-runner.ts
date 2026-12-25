@@ -77,7 +77,7 @@ export class ArchiveRunner {
     const pool = new RequestPool(this.transport, concurrency, requestsPerSecond, signal);
     const site = new Site(async resource => {
       this.checkSession(job);
-      const result = await pool.read(resource);
+      const result = await pool.read(resource, true);
       signal.throwIfAborted();
       this.checkSession(job);
       return result;

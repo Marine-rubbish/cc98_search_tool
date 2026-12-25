@@ -25,7 +25,7 @@ Node.js HTTP 服务 -> Scanner -> RequestPool -> WebSocket Bridge
 
 上图只画论坛扫描路径。CLI 和网页都调用同一本地 HTTP 服务。服务端负责匹配、持久化、采集和模型调用。Chrome 扩展在已登录标签页中执行受限的只读请求。
 
-当前服务只有一个活跃扫描位置，普通搜索和就业问答共用，扫描与全文采集互斥。浏览器多开、单任务请求并发、AI 审核并发是三个独立概念。跨任务排队、合并在途请求和共享扫描进度属于[多任务搜索架构规划](ARCHITECTURE.md#多任务搜索架构规划)。
+当前采用 [B+ 共享读取](ARCHITECTURE.md#多任务搜索架构规划)。普通搜索和就业问答最多同时运行 5 个，扫描与全文采集互斥。每个任务保留独立进度。同一服务最多同时发出 20 个论坛读取，默认每秒 10 次。启动服务前可设置环境变量 `CC98_GLOBAL_RATE` 为 1–50 的整数，修改后重启生效。模型调用独立限制为 6 并发。
 
 | 路径 | 职责 |
 | --- | --- |
@@ -118,7 +118,7 @@ npm run open -- --port 9878 --data-dir .cc98-other
 npm run --silent cli -- doctor --data-dir .cc98-other
 ```
 
-同一数据目录只能对应一个运行中的服务。启动器会优先复用已有服务，不会覆盖其端口。
+同一数据目录只能对应一个运行中的服务。启动器会优先复用已有服务，不会覆盖其端口。 如果 `doctor` 缺少 `schedule`，说明后台尚未支持多任务。等待当前操作完成后重启服务并刷新页面。验收时在任务运行期间分别点击页面和扩展弹窗的「新开搜索」，检查新标签页保持空白选择、提交后两页分别跟踪各自的任务。
 
 ## CLI
 
@@ -146,7 +146,7 @@ npm run --silent cli -- cancel JOB_ID
 npm run --silent cli -- history JOB_ID
 ```
 
-上面的搜索命令是互相独立的示例，运行下一条前先暂停或结束当前搜索。`--preset employment` 只选择就业版面。AI 问答、全量摘要和全文采集请使用网页或下方 HTTP 接口。`results` 每页最多返回 `1000` 条。`export` 包含当前轮次全部命中、候选、任务范围、覆盖说明和问题项。全文导出使用采集 ID。
+上面的搜索命令是互相独立的示例，可连续提交并按各自的任务 ID 查询。`--preset employment` 只选择就业版面。AI 问答、全量摘要和全文采集请使用网页或下方 HTTP 接口。`results` 每页最多返回 `1000` 条。`export` 包含当前轮次全部命中、候选、任务范围、覆盖说明和问题项。全文导出使用采集 ID。
 
 `resume` 会创建新轮次，保留已有结论并重试未完成项；`--topics` 只重试指定主题。连接或登录短时中断后的自动恢复不会创建新轮次。
 
@@ -197,7 +197,9 @@ CLI 从 `<data-dir>/server.json` 读取本机地址和鉴权凭据。不要把�
 | `POST` | `/api/archives/{archiveId}/{action}` | 支持 `pause`、`cancel`、`resume`、`retry` |
 | `GET` | `/api/archives/{archiveId}/export?format=jsonl` | 全文流式导出，格式为 `json`（默认）或 `jsonl` |
 
-`GET /api/doctor` 的 `connected` 表示扩展会话可用。`busy` 包含启动中、扫描中和采集中，`collecting` 单独标记采集。`summaryEnabled` 表示已配置模型密钥，不能证明远端可用。`defaultModels` 提供问答各阶段默认值。创建搜索成功返回 HTTP 201。资源忙返回 HTTP 409 和 `code: BUSY`，不会自动排队。检查任务列表后再决定何时重试。
+`GET /api/doctor` 的 `connected` 表示扩展会话可用。`busy` 包含启动、运行、排队和采集。`collecting` 为真时禁止提交搜索。`summaryEnabled` 表示已配置模型密钥，`defaultModels` 提供默认模型。创建搜索成功返回 HTTP 201，达到容量时返回的任务状态是 `queued`。重复恢复同一活跃任务、采集与搜索冲突等仍返回 HTTP 409 和 `code: BUSY`。
+
+`schedule.capacity` 是搜索容量，`running` 包含等待重连的任务，`preparing` 是正在准备的搜索或目录读取数量。`queue` 按入队顺序列出任务 ID。`forum` 包含当前和峰值并发、实际提交次数 `requests`、合并次数 `joined` 及剩余冷却毫秒 `cooldownMs`。`models` 提供模型请求的 `active`、`queued` 和 `limit`。
 
 ### 普通搜索与结果分页
 
@@ -295,6 +297,7 @@ CLI 从 `<data-dir>/server.json` 读取本机地址和鉴权凭据。不要把�
 
 | 状态 | 含义 |
 | --- | --- |
+| `queued` | 等待可用位置，可暂停或取消，自动启动时沿用当前轮次 |
 | `running` | 正在读取目录或主题 |
 | `waiting_connection` | 扩展连接暂时不可用，保留运行意图 |
 | `waiting_login` | 自动令牌恢复失败，等待登录恢复 |
@@ -333,10 +336,10 @@ CLI 从 `<data-dir>/server.json` 读取本机地址和鉴权凭据。不要把�
 
 ## 验证
 
-修改问答、采集或摘要接口时，可从项目根目录运行以下模拟测试。多任务方案仍在规划中，其验收场景单列在[架构文档](ARCHITECTURE.md#演进顺序与验收)。
+修改多任务、问答、采集或摘要接口时，可从项目根目录运行以下模拟测试。多任务场景见[架构文档](ARCHITECTURE.md#演进顺序与验收)。
 
 ```bash
-node --import tsx --test test/employment.test.ts test/archive.test.ts test/summary-runner.test.ts
+node --import tsx --test test/employment.test.ts test/archive.test.ts test/summary-runner.test.ts test/shared-forum.test.ts
 ```
 
 ```bash

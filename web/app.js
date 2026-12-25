@@ -5,13 +5,14 @@ import { drawEmployment, employmentProgress, setupModels, selectedModels } from 
 const $ = id => document.getElementById(id);
 let token, boards = [], selected = new Set([235, 459]), jobId = new URLSearchParams(location.search).get('job') || '',
   shown = 100, previousConnected = false, pollingError;
-const activeStatuses = new Set(['running', 'waiting_connection', 'waiting_login']);
+const activeStatuses = new Set(['queued', 'running', 'waiting_connection', 'waiting_login']);
 const summaryStatuses = new Set(['finished_unverified', 'partial', 'paused', 'cancelled']);
 const summaryReports = new Map();
 let summaryEnabled = false, summaryConnected = false, summaryJob, drawSequence = 0, summaryBatchSize = 20;
-let scannerBusy = false, submitting = false;
+let scannerBusy = false, collecting = false, legacyBusy = false, submitting = false, schedule, refreshSequence = 0;
 const drawnSummaries = new Map();
 const labels = {
+  queued: '排队中',
   running: '扫描中',
   waiting_connection: '等待扩展',
   waiting_login: '等待登录',
@@ -43,15 +44,19 @@ let drawArchives;
 
 function startControls() {
   const employment = $('queryMode').value === 'employment';
-  $('start').disabled = submitting || !summaryConnected || scannerBusy || (employment && !summaryEnabled);
-  $('start').firstChild.textContent = employment ? '开始问答搜索 ' : '开始搜索 ';
+  $('start').disabled = submitting || !summaryConnected || collecting || legacyBusy || (employment && !summaryEnabled);
+  $('start').firstChild.textContent = collecting ? '全文采集中 ' : legacyBusy ? '旧版服务正在搜索 ' : schedule && schedule.running >= schedule.capacity
+    ? '加入搜索队列 ' : employment ? '开始问答搜索 ' : '开始搜索 ';
   $('employmentKeyHint').hidden = summaryEnabled;
 }
 function rememberSelection() {
   const url = new URL(location.href);
   if ($('queryMode').value === 'employment') url.searchParams.set('mode', 'employment');
   else url.searchParams.delete('mode');
-  if (jobId) url.searchParams.set('job', jobId);
+  if (jobId) {
+    url.hash = '';
+    url.searchParams.set('job', jobId);
+  }
   else url.searchParams.delete('job');
   history.replaceState(null, '', url);
 }
@@ -246,8 +251,8 @@ async function drawJob() {
     $('archiveStart').hidden = true;
     $('archiveHint').textContent = '当前服务为旧版本，暂停搜索并重启本地服务后可采集全文。';
   }
-  $('jobState').textContent = labels[job.status] || job.status;
-  $('jobState').classList.toggle('waiting', job.status === 'waiting_connection' || job.status === 'waiting_login');
+  $('jobState').textContent = statusLabel(job);
+  $('jobState').classList.toggle('waiting', ['queued', 'waiting_connection', 'waiting_login'].includes(job.status));
   $('jobQuery').textContent = `「${job.options.keyword}」`;
   $('jobScope').textContent = `范围：${job.boards.map(b => `${b.name} (${b.id})`).join('、')} · 并发 ${job.options.concurrency}`;
   $('matched').textContent = result.total;
@@ -262,13 +267,14 @@ async function drawJob() {
   const activity = job.message || (cursorBoard && counts.pending + counts.working === 0 ? '正在读取目录' : '正在读取主题');
   $('progress').textContent = `已发现 ${counts.total} 个主题 · ${directory} · 请求 ${job.requests} 次 · ${activity}`;
   $('coverage').textContent = job.coverage.note;
-  const awaitingRecovery = job.research && job.status === 'paused' && job.desiredRunning;
+  const awaitingRecovery = job.status === 'paused' && job.desiredRunning;
   const active = activeStatuses.has(job.status) || awaitingRecovery;
   if (awaitingRecovery) $('jobState').textContent = '等待恢复连接';
   if (job.research) $('progress').textContent = employmentProgress(job, activeStatuses.has(job.status));
-  $('pause').hidden = !active; $('cancel').hidden = !active || !!job.research;
+  if (job.status === 'queued') $('progress').textContent = '有空位后会自动开始。暂停或取消可退出队列。';
+  $('pause').hidden = !active; $('cancel').hidden = !active;
   $('resume').hidden = active || (!!job.research && job.status === 'finished_unverified');
-  $('resume').disabled = scannerBusy || !!result.answers?.some(a => a.run === job.run && a.status === 'generating');
+  $('resume').disabled = collecting || legacyBusy || !!result.answers?.some(a => a.run === job.run && a.status === 'generating');
   const issues = [...job.issues.map(i => `${i.resource}：${i.message}`), ...job.failures.map(f => `主题 ${f.topicId}：${f.error}`)];
   $('failurePanel').hidden = !issues.length;
   $('failures').replaceChildren(...issues.map(text => { const li = document.createElement('li'); li.textContent = text; return li; }));
@@ -353,9 +359,39 @@ function renderSearchHit(hit) {
   return article;
 }
 
+function statusLabel(job) {
+  const position = job.status === 'queued' && schedule ? schedule.queue.indexOf(job.id) + 1 : 0;
+  return position ? `排队第 ${position} 位` : labels[job.status] || job.status;
+}
+
+function drawSchedule(jobs) {
+  $('schedule').hidden = !schedule;
+  if (!schedule) return;
+  const { running, capacity, queue, forum, models } = schedule;
+  $('capacity').textContent = `搜索占用 ${running} / ${capacity} · 排队 ${queue.length}`;
+  $('budget').textContent = `论坛并发 ${forum.active} / ${forum.concurrency} · 上限 ${forum.rate} 次/秒 · AI ${models.active} / ${models.limit}`;
+  $('readStats').textContent = `本次服务已发出 ${forum.requests} 次论坛请求，合并 ${forum.joined} 次重复读取。`
+    + (forum.cooldownMs ? ` 限流等待约 ${Math.ceil(forum.cooldownMs / 1000)} 秒。` : '');
+  const current = jobs.filter(job => activeStatuses.has(job.status))
+    .sort((a, b) => queue.indexOf(a.id) - queue.indexOf(b.id) || a.startedAt.localeCompare(b.startedAt));
+  $('activeJobs').replaceChildren(...current.map(job => {
+    const link = document.createElement('a'), state = document.createElement('span'), name = document.createElement('b');
+    link.href = '/?job=' + encodeURIComponent(job.id) + (job.research ? '&mode=employment' : '');
+    if (job.id === jobId) link.setAttribute('aria-current', 'page');
+    if (job.status !== 'running') link.dataset.waiting = '';
+    state.textContent = statusLabel(job);
+    name.textContent = (job.research ? '问答 · ' : '') + job.options.keyword;
+    link.title = name.textContent + ' · ' + job.id.slice(0, 8);
+    link.append(state, name);
+    return link;
+  }));
+}
+
 /* 刷新连接状态和任务列表，并在首次连上 Chrome 时自动加载版面。 */
 async function refresh() {
+  const sequence = ++refreshSequence;
   const doctor = await api('doctor');
+  if (sequence !== refreshSequence) return;
   if (doctor.defaultModels) setupModels(doctor.defaultModels);
   summaryEnabled = doctor.summaryEnabled;
   summaryBatchSize = doctor.summaryBatchSize ?? summaryBatchSize;
@@ -364,20 +400,27 @@ async function refresh() {
   $('connection').classList.toggle('connected', doctor.connected);
   $('setupHint').textContent = doctor.connected ? '已连接，可直接搜索' : '打开已登录的 CC98 即可自动连接';
   scannerBusy = doctor.busy;
+  schedule = doctor.schedule;
+  collecting = !!doctor.collecting;
+  legacyBusy = !schedule && doctor.busy;
+  $('legacyService').hidden = !!schedule;
   startControls();
-  $('refreshBoards').disabled = !doctor.connected || doctor.busy;
-  if (doctor.connected && !previousConnected) {
+  $('refreshBoards').disabled = !doctor.connected || collecting || legacyBusy;
+  if (doctor.connected && (!previousConnected || (!boards.length && !collecting && !legacyBusy))) {
     $('setup').open = false;
-    if (!doctor.busy) await loadBoards(true);
+    if (!legacyBusy && (!collecting || schedule)) await loadBoards(true);
   }
   previousConnected = doctor.connected;
   const allJobs = await api('jobs');
+  if (sequence !== refreshSequence) return;
   const jobs = $('queryMode').value === 'employment' ? allJobs.filter(job => job.research) : allJobs;
-  if (!jobId || !jobs.some(j => j.id === jobId)) jobId = jobs[0]?.id || '';
+  const blank = location.hash === '#new' && !jobId;
+  if (!blank && !jobs.some(j => j.id === jobId)) jobId = jobs[0]?.id || '';
   $('jobSelect').replaceChildren();
-  if (!jobs.length) $('jobSelect').add(new Option('暂无任务', ''));
-  for (const job of jobs) $('jobSelect').add(new Option(`${job.research ? '问答 · ' : ''}${job.options.keyword} · ${labels[job.status]}`, job.id));
+  if (blank || !jobs.length) $('jobSelect').add(new Option(blank ? '新搜索' : '暂无任务', ''));
+  for (const job of jobs) $('jobSelect').add(new Option(`${job.research ? '问答 · ' : ''}${job.options.keyword} · ${statusLabel(job)}`, job.id));
   $('jobSelect').value = jobId;
+  drawSchedule(allJobs);
   await drawJob();
 }
 

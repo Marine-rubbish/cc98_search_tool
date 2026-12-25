@@ -280,7 +280,7 @@ export async function readEmploymentPage(job: Job, candidate: Topic, site: Site,
   const firstDay = forumDay(candidate.createdAt);
   if (!saved && ((firstDay && outside(firstDay)) || (scope?.from && lastDay && lastDay < scope.from)))
     return excludeDate(candidate);
-  const topic = saved?.from ? candidate : await site.topic(candidate.id);
+  const topic = saved?.from ? candidate : await site.topic(candidate.id, !!saved?.restarted);
   signal.throwIfAborted();
   const board = job.boards.find(b => b.id === topic.boardId);
   if (!board) { store.finishTopic(job, topic, 'out_of_scope'); return; }
@@ -289,7 +289,7 @@ export async function readEmploymentPage(job: Job, candidate: Topic, site: Site,
   const title = relevance(topic.title, plan);
   const context = floorContext(plan, title);
   const page: EmploymentProgress = saved ?? { from: 0, lastFloor: 0, floors: [] };
-  const posts = await site.posts(topic.id, page.from, !!scope);
+  const posts = await site.posts(topic.id, page.from, !!scope, !!page.restarted);
   signal.throwIfAborted();
   if (!page.from && !posts.length) throw new ScanError('PAGINATION', '主题未返回可读楼层');
   if (!page.from && scope) {
@@ -320,7 +320,7 @@ export async function readEmploymentPage(job: Job, candidate: Topic, site: Site,
   const done = !posts.length || page.from >= topic.replyCount + 1;
   const best = page.floors[0];
   if (best || done) {
-    const after = await site.topic(topic.id);
+    const after = await site.topic(topic.id, true);
     signal.throwIfAborted();
     if (!sameTopic(topic, after)) {
       // 版本变化时连同旧片段一起撤回，最多从新基线重读一次。
