@@ -2,7 +2,7 @@ import { visibleText } from './matcher.js';
 import { parseEmploymentPlan, planInstruction } from './employment.js';
 import { RequestPool } from './pool.js';
 import { queryKey } from './query.js';
-import { Site, topicUrl } from './site.js';
+import { Site, sameForumAccount, topicUrl } from './site.js';
 import { defaultModels, ScanError, type Job, type Match, type ModelSetting, type Transport } from './types.js';
 
 export const summaryBatchSize = 20;
@@ -236,8 +236,8 @@ export function createSummarizer(
   const checkSession = (job: Job) => {
     const session = transport.session();
     if (!session) throw new ScanError('SUMMARY_SESSION', '请连接已登录 CC98 的浏览器扩展，再继续生成摘要');
-    if (session.accountId !== job.session.accountId || session.forumBase !== job.session.forumBase)
-      throw new ScanError('SUMMARY_SESSION', '请切换到执行这次搜索的 CC98 账号和站点');
+    if (!sameForumAccount(session, job.session))
+      throw new ScanError('SUMMARY_SESSION', '请在 CC98 官网或浙大 WebVPN 中连接执行这次搜索的 CC98 账号');
   };
   async function summarize(prompt: string, sources: SummarySource[], signal: AbortSignal, beforeRequest: (prompt: string) => void,
     mode: SummaryMode, reason = false, model: ModelSetting['model'] = mode === 'answer' ? defaultModels.answer.model : 'deepseek-flash') {

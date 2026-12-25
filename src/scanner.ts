@@ -1,5 +1,5 @@
 import { Store } from './store.js';
-import { Site, topicUrl } from './site.js';
+import { Site, sameForumAccount, topicUrl } from './site.js';
 import { RequestPool, wait } from './pool.js';
 import { compileQuery, visibleText, type CompiledQuery } from './matcher.js';
 import { companyQuery, createPublicAliasSearch, extractCommunityAliases, queryCompanies, snapshotAliases } from './community-aliases.js';
@@ -48,7 +48,7 @@ export class Scanner {
       const pool = new RequestPool(this.transport, 1, 5, new AbortController().signal);
       const boards = await new Site(r => pool.read(r)).boards();
       const current = this.requireSession();
-      if (current.accountId !== session.accountId || current.forumBase !== session.forumBase)
+      if (!sameForumAccount(current, session))
         throw new ScanError('SESSION_CHANGED', '读取期间浏览器会话已改变，请刷新版面', true);
       this.store.saveBoards(session, boards);
       return boards;
@@ -86,7 +86,7 @@ export class Scanner {
       }
       /* 目录读取期间可能切换账号或标签页，创建任务前再核对一次会话。 */
       const current = this.requireSession();
-      if (current.accountId !== session.accountId || current.forumBase !== session.forumBase)
+      if (!sameForumAccount(current, session))
         throw new ScanError('SESSION_CHANGED', '浏览器会话已改变，请重新开始', true);
       this.store.saveBoards(session, boards);
       const job = this.store.create(options, session, selected);
@@ -105,8 +105,8 @@ export class Scanner {
       throw new ScanError('BUSY', '请先暂停审核或等待回答生成后再继续搜索');
     if (job.research && job.status === 'finished_unverified') throw new ScanError('INPUT', '这个问题的搜索已完成');
     const session = this.requireSession();
-    if (session.accountId !== job.session.accountId || session.forumBase !== job.session.forumBase)
-      throw new ScanError('ACCOUNT', '请连接创建该任务时使用的账号和站点');
+    if (!sameForumAccount(session, job.session))
+      throw new ScanError('ACCOUNT', '请在 CC98 官网或浙大 WebVPN 中登录创建该任务的同一 CC98 账号，再重新连接');
     const selected = topicIds ? [...new Set(topicIds)] : undefined;
     this.launch(this.store.resume(job, selected), selected);
     return this.store.get(id);
@@ -162,7 +162,7 @@ export class Scanner {
     if (!session || this.busy()) return;
     const job = this.store.list().find(candidate => candidate.desiredRunning && candidate.status === 'paused');
     if (!job) return;
-    if (session.accountId !== job.session.accountId || session.forumBase !== job.session.forumBase) {
+    if (!sameForumAccount(session, job.session)) {
       job.desiredRunning = false;
       job.message = '浏览器账号或站点与待恢复任务不一致，任务保持暂停';
       this.store.save(job);
@@ -188,7 +188,7 @@ export class Scanner {
       const aborted = () => finish(() => reject(signal.reason));
       const connected = (session: ReturnType<Transport['session']>) => {
         if (!session) return;
-        if (session.accountId !== job.session.accountId || session.forumBase !== job.session.forumBase) {
+        if (!sameForumAccount(session, job.session)) {
           job.status = 'paused';
           job.desiredRunning = false;
           job.message = '浏览器账号或站点已改变，任务保持暂停';
@@ -227,7 +227,7 @@ export class Scanner {
         try {
           /* 每个实际请求前核对账号和站点，避免任务跨会话继续读取。 */
           const session = this.requireSession();
-          if (session.accountId !== job.session.accountId || session.forumBase !== job.session.forumBase)
+          if (!sameForumAccount(session, job.session))
             throw new ScanError('SESSION_CHANGED', '浏览器账号或标签页已改变', true);
           const data = await pool.read(r);
           signal.throwIfAborted();

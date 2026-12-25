@@ -14,6 +14,7 @@ import { EmploymentAnswers } from './employment-answers.js';
 import { ArchiveRunner } from './archive-runner.js';
 import { exportArchive } from './archive-export.js';
 import type { CommunityAlias, Transport } from './types.js';
+import { currentTopicUrl } from './site.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
@@ -100,7 +101,9 @@ export async function startServer(options: {
   /* 以 UTF-8 JSON 写回响应，并统一序列化接口结果。 */
   function json(res: ServerResponse, value: unknown, status = 200) {
     res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-    res.end(JSON.stringify(value));
+    const base = transport.session()?.forumBase;
+    res.end(JSON.stringify(value, (key, item) =>
+      base && key === 'url' && typeof item === 'string' ? currentTopicUrl(item, base) : item));
   }
 
   /* 处理本地页面、鉴权后的 API 和有限的静态文件；所有错误统一转为 JSON。 */

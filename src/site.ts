@@ -1,5 +1,26 @@
-import type { Board, Post, Topic, Resource } from './types.js';
+import type { Board, Post, Topic, Resource, Session } from './types.js';
 import { ScanError } from './types.js';
+
+/* 浙大 WebVPN 为多个站点共用域名，只有 CC98 的完整映射路径与官网等价。 */
+const cc98Bases = new Set([
+  'https://www.cc98.org/',
+  'https://cc98.org/',
+  'https://webvpn.zju.edu.cn/https/77726476706e69737468656265737421e7e056d22433310830079bab/',
+]);
+
+export function sameForumAccount(current: Session, saved: Session) {
+  return current.accountId === saved.accountId && (current.forumBase === saved.forumBase ||
+    (cc98Bases.has(current.forumBase) && cc98Bases.has(saved.forumBase)));
+}
+
+/* 仅在展示时切换历史主题链接的入口，保留原任务及归档的站点记录。 */
+export function currentTopicUrl(url: string, base: string) {
+  if (!cc98Bases.has(base)) return url;
+  for (const source of cc98Bases) {
+    if (url.startsWith(source + 'topic/')) return base + url.slice(source.length);
+  }
+  return url;
+}
 
 export function topicUrl(forumBase: string, topicId: number, floor?: number) {
   const page = floor === undefined ? '1' : `${Math.ceil(floor / 10)}#${floor % 10}`;

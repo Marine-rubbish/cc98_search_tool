@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { visibleText } from './matcher.js';
 import { RequestPool } from './pool.js';
-import { Site, topicUrl } from './site.js';
+import { Site, sameForumAccount, topicUrl } from './site.js';
 import type { Store } from './store.js';
 import { sameTopic } from './topic-verifier.js';
 import { errorInfo, ScanError, type Job, type Post, type Transport } from './types.js';
@@ -18,8 +18,8 @@ export class ArchiveRunner {
 
   private checkSession(job: Job) {
     const session = this.transport.session();
-    if (!session || session.accountId !== job.session.accountId || session.forumBase !== job.session.forumBase)
-      throw new ScanError('ACCOUNT', '请连接创建搜索任务时使用的账号和站点，再继续采集', true);
+    if (!session || !sameForumAccount(session, job.session))
+      throw new ScanError('ACCOUNT', '请在 CC98 官网或浙大 WebVPN 中连接原搜索账号，再继续采集', true);
   }
 
   private ready(job: Job) {

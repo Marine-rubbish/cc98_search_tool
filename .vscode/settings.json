@@ -1,0 +1,13 @@
+{
+  "github.copilot.chat.commitMessageGeneration.instructions": [
+    {
+      "file": "./AGENTS.md"
+    },
+    {
+      "text": "只输出中文 Git 提交信息，类型前缀只写一次。先检查修改前的失败路径与回归测试。已有流程出现误判、误拒、恢复失败或错误链接时优先用 bugfix，标题写明触发条件和故障。只有独立新增用户能力时才用 feature。禁止缩写为 fix 或 feat。不要根据历史提交频率、最近的 scope、新增函数数量或文档中的“支持”一词选类型。"
+    },
+    {
+      "text": "项目约定：CC98 官网和浙大 WebVPN 都是已支持的入口。同一账号切换这两个入口后无法恢复任务、会话被误判或历史链接错误，均归 bugfix(search)。涉及共用会话判断时，即使同时修改 summarizer.ts 也不选 ai。仅在改动涉及上述问题时应用此规则。"
+    }
+  ]
+}

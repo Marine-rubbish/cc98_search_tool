@@ -6,7 +6,7 @@ import { Scanner } from '../src/scanner.js';
 import { Store } from '../src/store.js';
 import { RequestPool, wait } from '../src/pool.js';
 import { matchText, visibleText } from '../src/matcher.js';
-import { Site } from '../src/site.js';
+import { Site, currentTopicUrl, sameForumAccount } from '../src/site.js';
 import { parseOptions, ScanError } from '../src/types.js';
 import { Fixture } from './fixture.js';
 
@@ -110,6 +110,29 @@ test('失败楼层不能变成无匹配，恢复只重试未完成项并保留�
     assert.equal(store.history(resumed).length, 2);
     assert.equal(store.results(resumed, 0, 100, 1).some(m => m.topicId === 4), false);
     assert.equal(fixture.calls.slice(resumedCalls).some(r => r.kind === 'posts' && r.id === 4), false);
+  } finally { store.close(); }
+});
+
+test('直连和浙大 WebVPN 可用同一账号恢复旧任务，其他站点和账号仍被拒绝', async () => {
+  const fixture = new Fixture();
+  const { scanner, store, job } = await scan(fixture);
+  const vpn = 'https://webvpn.zju.edu.cn/https/77726476706e69737468656265737421e7e056d22433310830079bab/';
+  const other = 'https://webvpn.zju.edu.cn/https/abcdef0123/';
+  try {
+    fixture.setSession({ accountId: '43', forumBase: vpn });
+    assert.throws(() => scanner.resume(job.id), { code: 'ACCOUNT' });
+    fixture.setSession({ ...job.session, forumBase: other });
+    assert.throws(() => scanner.resume(job.id), { code: 'ACCOUNT' });
+    fixture.setSession({ ...job.session, forumBase: vpn });
+    assert.ok(sameForumAccount(job.session, fixture.session()!));
+    scanner.resume(job.id);
+    await scanner.settled();
+    const resumed = store.get(job.id);
+    assert.equal(resumed.status, 'finished_unverified');
+    assert.deepEqual(resumed.session, job.session);
+    const url = store.results(resumed).find(hit => hit.topicId === 1)!.url;
+    assert.equal(currentTopicUrl(url, vpn), vpn + 'topic/1/10#0');
+    assert.equal(currentTopicUrl(url, other), url);
   } finally { store.close(); }
 });
 
